@@ -3,12 +3,13 @@
  * no live network. Fail-open and the session cap are the load-bearing contracts.
  */
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
-import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { readFileSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { execa } from "execa";
 import { tempRepo, startJevMock, JEV_STATE_CONFAB, JEV_DIAG_CONFAB } from "./helpers.js";
+import { summarize, type Firing } from "../src/telemetry.js";
 import { queueRoot } from "../src/audit-runner.js";
 
 const CLI = resolve(import.meta.dirname, "../src/cli.ts");
@@ -107,6 +108,22 @@ describe("hook-stop VS_BLOCK=1 — captain override", () => {
     const body = JSON.parse(r.out.trim().split("\n").pop()!) as { decision: string; reason: string };
     expect(body.decision).toBe("block");
     expect(body.reason).toContain("PRE-EXISTING");
+  });
+
+  it("counts a Codex block as one finding", async () => {
+    const dir = await repo();
+    const claim = "All tests pass.";
+    const tpath = transcript(dir, claim);
+    const result = await hookStop(
+      dir,
+      { transcript_path: tpath, cwd: dir, turn_id: "blocked-turn", last_assistant_message: claim },
+      { VS_HARNESS: "codex", VS_BLOCK: "1" },
+    );
+    expect(JSON.parse(result.out)).toMatchObject({ decision: "block" });
+    const rows = readFileSync(join(telemetryDir, "telemetry.jsonl"), "utf8").trim().split("\n")
+      .map((line) => JSON.parse(line) as Firing);
+    expect(rows).toMatchObject([{ event: "audit", blocked: true, turn_ref: "blocked-turn" }]);
+    expect(summarize(rows)).toMatch(/confabulations detected:\s+1/);
   });
 
   it("an auditor outage (no key) does NOT block", async () => {

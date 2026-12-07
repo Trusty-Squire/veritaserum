@@ -11,7 +11,6 @@
  * catch a false "done". The hook IS the product.
  */
 import { execa } from "execa";
-import { parseDocument, Document } from "yaml";
 import { existsSync, readFileSync, writeFileSync, mkdirSync, copyFileSync, readdirSync, chmodSync, cpSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, dirname, basename, resolve } from "node:path";
@@ -240,18 +239,37 @@ function hookCommand(target: Target, sub: "hook-stop" | "hook-prompt" | "hook-se
 /** Harnesses whose config dir exists on this machine (for a no-arg suggestion). */
 export function detectHarnesses(): Target[] {
   const found: Target[] = [];
-  if (existsSync(join(homedir(), ".claude"))) found.push("claude-code");
-  if (existsSync(join(homedir(), ".config", "goose"))) found.push("goose");
+  if (existsSync(join(homedir(), ".claude")) || existsSync(join(process.cwd(), ".claude", "settings.json"))) found.push("claude-code");
+  if (existsSync(join(homedir(), ".config", "goose")) || existsSync(gooseDest(false)) || existsSync(gooseDest(true))) found.push("goose");
   if (existsSync(join(homedir(), ".codex"))) found.push("codex");
   return found;
 }
 
-export interface InstallResult {
+export type HookEvent = "Stop" | "UserPromptSubmit" | "SessionStart";
+
+const contracts: Record<Target, { events: readonly HookEvent[]; context: "claude-json" | "json" | "none" }> = {
+  "claude-code": { events: ["Stop", "UserPromptSubmit", "SessionStart"], context: "claude-json" },
+  codex: { events: ["Stop", "UserPromptSubmit"], context: "json" },
+  goose: { events: ["Stop"], context: "none" },
+};
+
+export interface InstalledHook {
+  event: HookEvent;
+  command: string;
+  ours: boolean;
+}
+
+export interface Installation {
   target: Target;
+  primaryFile: string;
+  contract: typeof contracts[Target];
+  slots: InstalledHook[];
+}
+
+export interface InstallResult extends Installation {
   hookCmd: string;
   steps: string[]; // formatted status lines
   manual: string[]; // manual-completion instructions (empty when fully automated)
-  primaryFile: string;
 }
 
 export async function installTarget(target: Target, opts: { global?: boolean; project?: boolean }): Promise<InstallResult> {
@@ -273,7 +291,6 @@ interface HookGroup {
   matcher?: string;
   hooks?: HookEntry[];
 }
-type HookEvent = "Stop" | "UserPromptSubmit" | "SessionStart";
 interface Settings {
   hooks?: Partial<Record<HookEvent, HookGroup[]>> & Record<string, unknown>;
   [k: string]: unknown;
@@ -284,28 +301,59 @@ interface Settings {
  *  hook-stop`, `… node <path>/cli.js hook-stop`, `… node '<path>/hook-cli.cjs'`,
  *  `veritaserum-hook`. Keying on the last whitespace token misses the quoted-path
  *  shapes, which left stale Stop hooks behind on upgrade (double audits per turn). */
-function isVeritaserumHookCommand(command: string, harness: string): boolean {
-  return (
-    command.includes(`VS_HARNESS=${harness}`) &&
-    /\bveritaserum\b|veritaserum-hook|hook-cli\.cjs|\bhook-(?:stop|prompt|session-start|seal-reminder)\b/.test(command)
-  );
+function isVeritaserumHookCommand(command: string, target: Target): boolean {
+  if (target === "goose") return /(?:\$\{PLUGIN_ROOT\}|\$PLUGIN_ROOT)\/scripts\/vs-stop(?:-block)?\.sh\b/.test(command);
+  const harness = command.match(/^\s*(?:[A-Z_]+=\S+\s+)*?VS_HARNESS=([^\s]+)/)?.[1];
+  return harness === target && /(?:^|[\s/'"])(?:veritaserum(?:-hook)?|vs-hook-(?:stop|prompt|session-start)|hook-cli\.cjs|hook-(?:stop|prompt|session-start|seal-reminder))(?=$|[\s'"])/.test(command);
+}
+
+function installationAt(target: Target, primaryFile: string): Installation {
+  const contract = contracts[target];
+  const slots: InstalledHook[] = [];
+  let settings: Settings;
+  try {
+    settings = JSON.parse(readFileSync(primaryFile, "utf8")) as Settings;
+  } catch {
+    return { target, primaryFile, slots, contract };
+  }
+  for (const event of contract.events) {
+    const groups = settings?.hooks?.[event];
+    if (!Array.isArray(groups)) continue;
+    for (const group of groups) {
+      if (!Array.isArray(group?.hooks)) continue;
+      for (const hook of group.hooks) {
+        if (typeof hook?.command === "string" && hook.command) {
+          slots.push({ event, command: hook.command, ours: isVeritaserumHookCommand(hook.command, target) });
+        }
+      }
+    }
+  }
+  return { target, primaryFile, slots, contract };
+}
+
+export function describeInstallation(target: Target, opts: { global?: boolean; project?: boolean } = {}): Installation {
+  if (target === "codex") return installationAt(target, join(homedir(), ".codex", "hooks.json"));
+  const config = (project: boolean): string => target === "goose"
+    ? join(gooseDest(project), "hooks", "hooks.json")
+    : join(project ? process.cwd() : homedir(), ".claude", "settings.json");
+  const project = config(true);
+  return installationAt(target, !opts.global && (opts.project || existsSync(project)) ? project : config(false));
 }
 
 /** Merge one command hook into settings.hooks[event], idempotently: any prior
  *  veritaserum hook for the same harness (whatever invocation shape wrote it) is
  *  replaced, duplicates are dropped. Returns true when the settings changed.
- *  `matcher` scopes SessionStart hooks (e.g. "compact"). */
-function mergeHook(settings: Settings, event: HookEvent, cmd: string, matcher?: string): boolean {
+ */
+function mergeHook(settings: Settings, target: Target, event: HookEvent, cmd: string): boolean {
   const hooks = (settings.hooks && typeof settings.hooks === "object" ? settings.hooks : {}) as Partial<Record<HookEvent, HookGroup[]>>;
   const groups = Array.isArray(hooks[event]) ? hooks[event]! : [];
-  const harness = cmd.match(/\bVS_HARNESS=([^\s]+)/)?.[1];
-  if (harness) {
+  {
     let kept = false;
     let changed = false;
     for (const group of groups) {
       if (!Array.isArray(group.hooks)) continue;
       group.hooks = group.hooks.filter((hook) => {
-        if (!isVeritaserumHookCommand(hook.command, harness)) return true;
+        if (!isVeritaserumHookCommand(hook.command, target)) return true;
         if (kept) {
           changed = true;
           return false;
@@ -325,7 +373,7 @@ function mergeHook(settings: Settings, event: HookEvent, cmd: string, matcher?: 
     }
   }
   if (groups.some((g) => Array.isArray(g.hooks) && g.hooks.some((h) => h.command === cmd))) return false;
-  groups.push({ ...(matcher ? { matcher } : {}), hooks: [{ type: "command", command: cmd }] });
+  groups.push({ hooks: [{ type: "command", command: cmd }] });
   hooks[event] = groups;
   settings.hooks = hooks;
   return true;
@@ -387,12 +435,12 @@ async function installClaudeCode(hookCmd: string, global: boolean): Promise<Inst
   }
 
   const removedSeal = removeSealReminderHook(settings);
-  const addedStop = mergeHook(settings, "Stop", hookCmd);
-  const addedPrompt = mergeHook(settings, "UserPromptSubmit", hookCommand("claude-code", "hook-prompt"));
+  const addedStop = mergeHook(settings, "claude-code", "Stop", hookCmd);
+  const addedPrompt = mergeHook(settings, "claude-code", "UserPromptSubmit", hookCommand("claude-code", "hook-prompt"));
   // Door 2 (autonomous-fleet delivery): a SessionStart hook sweeps strays — another
   // session's undelivered feedback in this repo — into a fresh session's initial
   // context, so catches from one-shot/notification-ended sessions still reach a human.
-  const addedSessionStart = mergeHook(settings, "SessionStart", hookCommand("claude-code", "hook-session-start"));
+  const addedSessionStart = mergeHook(settings, "claude-code", "SessionStart", hookCommand("claude-code", "hook-session-start"));
   if (addedStop || addedPrompt || addedSessionStart || removedSeal) {
     writeFileSync(file, JSON.stringify(settings, null, 2) + "\n");
     const added = [addedStop && "Stop", addedPrompt && "UserPromptSubmit", addedSessionStart && "SessionStart"].filter(Boolean).join(" + ");
@@ -404,7 +452,7 @@ async function installClaudeCode(hookCmd: string, global: boolean): Promise<Inst
   removeSealRuleBlock(global ? join(homedir(), ".claude", "CLAUDE.md") : join(process.cwd(), "CLAUDE.md"), steps);
 
   const manual: string[] = [];
-  return { target: "claude-code", hookCmd, steps, manual, primaryFile: file };
+  return { ...installationAt("claude-code", file), hookCmd, steps, manual };
 }
 
 // --- goose: install the real plugin (v3, SPEC.md §3 "goose first" / §4
@@ -453,15 +501,15 @@ function installGoose(project: boolean): InstallResult {
   // open to PATH/checkout resolution.
   if (existsSync(join(pkgRoot(), "dist", "hook-cli.cjs"))) {
     copyPackageRuntimeFrom(pkgRoot(), join(dest, "runtime", "node_modules"));
+    writeFileSync(join(dest, "runtime", "node-path"), process.execPath + "\n", "utf8");
     steps.push(s.ok(`copied self-contained hook runtime → ${s.dim(join(dest, "runtime"))}`));
   }
 
 
   return {
-    target: "goose",
+    ...installationAt("goose", hooksDest),
     hookCmd: join(dest, "scripts", "vs-stop.sh"),
     steps,
-    primaryFile: hooksDest,
     manual: [
       `plugin installed at ${s.dim(dest)} (${project ? "project" : "user"} scope).`,
       "restart goose (plugin discovery runs at startup) — no config.yaml edit, no",
@@ -498,8 +546,8 @@ function installResolvedAdapter(target: "codex", hookCmd: string): InstallResult
   }
 
   const before = previousCommands(settings);
-  const addedStop = mergeHook(settings, "Stop", hookCmd);
-  const addedPrompt = mergeHook(settings, "UserPromptSubmit", hookCommand("codex", "hook-prompt"));
+  const addedStop = mergeHook(settings, target, "Stop", hookCmd);
+  const addedPrompt = mergeHook(settings, target, "UserPromptSubmit", hookCommand("codex", "hook-prompt"));
   if (addedStop || addedPrompt) {
     writeFileSync(out, JSON.stringify(settings, null, 2) + "\n");
     const added = [addedStop && "Stop", addedPrompt && "UserPromptSubmit"].filter(Boolean).join(" + ");
@@ -531,7 +579,7 @@ function installResolvedAdapter(target: "codex", hookCmd: string): InstallResult
   }
   manual.push("already-running codex sessions read hooks.json at startup — restart them");
 
-  return { target, hookCmd, steps, primaryFile: out, manual };
+  return { ...installationAt(target, out), hookCmd, steps, manual };
 }
 
 /** The command currently wired for each hook slot, before we touch it. */
@@ -568,11 +616,11 @@ function untrustedHooks(hooksPath: string, settings: Settings, before: Map<strin
     // No config at all → nothing has ever been trusted.
   }
   const inert: string[] = [];
-  for (const event of ["Stop", "UserPromptSubmit"] as const) {
+  for (const event of contracts.codex.events) {
     const groups = (settings.hooks?.[event] ?? []) as HookGroup[];
     groups.forEach((group, gi) => {
       group.hooks?.forEach((hook, hi) => {
-        if (!hook.command.includes("veritaserum") && !hook.command.includes("VS_HARNESS")) return;
+        if (!isVeritaserumHookCommand(hook.command, "codex")) return;
         const slot = `${slotEvent(event)}:${gi}:${hi}`;
         const trusted = config.includes(`[hooks.state."${hooksPath}:${slot}"]`);
         const changed = before.get(slot) !== undefined && before.get(slot) !== hook.command;

@@ -8,17 +8,14 @@ dependencies:
   execa:
     specifier: ^9.5.1
     version: 9.6.1
-  yaml:
-    specifier: ^2.6.1
-    version: 2.9.0
-  zod:
-    specifier: ^3.24.1
-    version: 3.25.76
 
 devDependencies:
   '@types/node':
     specifier: ^22.10.2
     version: 22.20.0
+  esbuild:
+    specifier: 0.28.1
+    version: 0.28.1
   tsx:
     specifier: ^4.19.2
     version: 4.23.0
@@ -1283,17 +1280,7 @@ packages:
       stackback: 0.0.2
     dev: true
 
-  /yaml@2.9.0:
-    resolution: {integrity: sha512-2AvhNX3mb8zd6Zy7INTtSpl1F15HW6Wnqj0srWlkKLcpYl/gMIMJiyuGq2KeI2YFxUPjdlB+3Lc10seMLtL4cA==}
-    engines: {node: '>= 14.6'}
-    hasBin: true
-    dev: false
-
   /yoctocolors@2.1.2:
     resolution: {integrity: sha512-CzhO+pFNo8ajLM2d2IW/R93ipy99LWjtwblvC1RsoSUMZgyLbYFr221TnSNT7GjGdYui6P459mw9JH/g/zW2ug==}
     engines: {node: '>=18'}
-    dev: false
-
-  /zod@3.25.76:
-    resolution: {integrity: sha512-gzUt/qt81nXsFGKIFcC3YnfEAx5NkunCfnDlvuBSSFS02bcXu4Lmea0AFIUwbLWxWPx3d9p8S5QoaujKcNQxcQ==}
     dev: false

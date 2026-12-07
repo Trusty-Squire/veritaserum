@@ -2,8 +2,8 @@
 
 Ground-truth layer for coding agents. Spec: SPEC.md (Jev-only as of 2026-09-19 — deterministic load-bearing-claim filter + Jev Choice + code-owned templates; no CLI auditor, no local model, no embedder). Design history: DESIGN.md, ASSUMPTIONS.md.
 
-Production-seam validation is `pnpm stress:production`; its contract and current
-findings live in `docs/STRESS-TEST-PROMPT.md` and `docs/STRESS-TEST-FINDINGS.md`.
+Production-seam validation is `pnpm stress:production`. Its contract is in
+`docs/STRESS-TEST-PROMPT.md`; historical findings are in `docs/STRESS-TEST-FINDINGS.md`.
 
 Jev blocking (captain override of R5, not a missing feature): `VS_BLOCK=1` on,
 unset/`VS_BLOCK=0` off. Auditor is Jev when `TYPESAFE_API_KEY` is set. Metric:

@@ -121,7 +121,7 @@ describe("hook-stop-goose-block — a supported verdict lets the turn finish (ex
 });
 
 describe("hook-stop-goose-block — R3 per-session block cap: never deadlock", () => {
-  it("a session already at VS_BLOCK_CAP → exit 0 even on a contradicted verdict, and Jev is never even invoked", async () => {
+  it("a session already at VS_BLOCK_CAP → exit 0 even on a contradicted verdict", async () => {
     const dir = await repo();
     makeGooseDb([
       { sessionId: "s-at-cap", role: "user", contentJson: textBlock("run the test suite"), ts: 100 },

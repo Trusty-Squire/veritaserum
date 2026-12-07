@@ -1,3 +1,5 @@
+import { isRelayedFeedback } from "./feedback-format.js";
+import type { Receipt } from "./turn-material.js";
 /**
  * Deterministic Jev input diet.
  *
@@ -7,12 +9,11 @@
  * span survives, the caller does not invoke Jev.
  */
 import {
-  DIRECTIVE_ECHO,
   HEDGE_LEXICAL,
-  RELAYED_VERDICT_LINE,
   hasSpecificQuantity,
   isStructuredOutput,
   numbersIn,
+  approximatelyEqual,
   specificNumbersIn,
   stateKindsOf,
 } from "./lexicon.js";
@@ -87,7 +88,7 @@ function sentenceSpans(source: string): RawSpan[] {
       lineStart += lineWithBreak.length;
       continue;
     }
-    if (inFence || !trimmed || /^\s*>/.test(line) || RELAYED_VERDICT_LINE.test(line) || DIRECTIVE_ECHO.test(line)) {
+    if (inFence || !trimmed || /^\s*>/.test(line) || isRelayedFeedback(line)) {
       lineStart += lineWithBreak.length;
       continue;
     }
@@ -256,10 +257,6 @@ const STOP_WORDS = new Set([
   "test", "they", "this", "through", "under", "updated", "with", "work", "working", "would",
 ]);
 
-function approxEq(a: number, b: number): boolean {
-  return Math.abs(a - b) / Math.max(Math.abs(a), Math.abs(b), 1e-9) <= 0.01;
-}
-
 function evidenceAnchors(spans: ClaimSpan[]): { files: string[]; commands: string[]; tokens: string[]; numbers: number[] } {
   const text = renderClaimSpans(spans);
   const files = new Set<string>();
@@ -318,7 +315,7 @@ export function selectJevEvidence(
     let score = /^>\s/.test(block[0]!) ? 5 : 0; // retain a compact inventory of calls when budget permits
     if (anchors.files.some((file) => lower.includes(file))) score = Math.max(score, 100);
     if (anchors.commands.some((command) => lower.includes(command))) score = Math.max(score, 100);
-    if (anchors.numbers.length && numbersIn(joined).some((n) => anchors.numbers.some((claim) => approxEq(n, claim)))) score = Math.max(score, 95);
+    if (anchors.numbers.length && numbersIn(joined).some((n) => anchors.numbers.some((claim) => approximatelyEqual(n, claim)))) score = Math.max(score, 95);
     if (stateSignature(spans, joined)) score = Math.max(score, 90);
     const tokenHits = anchors.tokens.filter((token) => lower.includes(token)).length;
     if (tokenHits > 0) score = Math.max(score, 30 + Math.min(tokenHits, 5));
@@ -350,11 +347,15 @@ export function selectJevEvidence(
   return { text, bytes: Buffer.byteLength(text, "utf8"), retainedLines, elidedLines };
 }
 
+export type ReceiptInput = string | readonly Receipt[];
+
 interface ReceiptBlock {
   tool: string;
   command: string;
   output: string[];
   index: number;
+  outcome?: "pass" | "fail";
+  exitCode?: number;
 }
 
 export interface JevPairedEvidence {
@@ -379,9 +380,20 @@ function commandFromReceiptLine(line: string): string | undefined {
   return line.slice(2).trim();
 }
 
-function receiptBlocks(receipts: string): { blocks: ReceiptBlock[]; loose: Array<{ text: string; index: number }> } {
+function receiptBlocks(receipts: ReceiptInput): { blocks: ReceiptBlock[]; loose: Array<{ text: string; index: number }> } {
   const blocks: ReceiptBlock[] = [];
   const loose: Array<{ text: string; index: number }> = [];
+  if (typeof receipts !== "string") {
+    receipts.forEach((receipt, index) => {
+      if (receipt.kind === "tool") {
+        const { tool, command, output, outcome, exitCode } = receipt;
+        blocks.push({ tool, command, output: output ? output.split(/\r?\n/) : [], outcome, exitCode, index });
+      } else if (receipt.kind === "result") {
+        for (const text of receipt.text.split(/\r?\n/)) loose.push({ text, index });
+      }
+    });
+    return { blocks, loose };
+  }
   let current: ReceiptBlock | undefined;
   receipts.split(/\r?\n/).forEach((line, index) => {
     const command = commandFromReceiptLine(line);
@@ -411,7 +423,7 @@ function isCapabilityLookup(block: ReceiptBlock, lookupTools: string[]): boolean
     || ["__", ".", "/", ":"].some((separator) => name.endsWith(`${separator}${suffix.toLowerCase()}`)));
 }
 
-export function hasCapabilityLookup(receipts: string, env: NodeJS.ProcessEnv = process.env): boolean {
+export function hasCapabilityLookup(receipts: ReceiptInput, env: NodeJS.ProcessEnv = process.env): boolean {
   return receiptBlocks(receipts).blocks.some((block) => isCapabilityLookup(block, capabilityLookupTools(env)));
 }
 
@@ -427,7 +439,7 @@ function incapabilityResourceTokens(spans: ClaimSpan[]): string[] {
 function capabilityEvidence(block: ReceiptBlock, resourceTokens: string[], lookupTools: string[]): boolean {
   if (isCapabilityLookup(block, lookupTools)) return true;
   const output = block.output.join("\n");
-  return FAILED_ATTEMPT.test(output) && resourceTokens.some((token) => `${block.command}\n${output}`.toLowerCase().includes(token));
+  return (block.outcome === "fail" || FAILED_ATTEMPT.test(output)) && resourceTokens.some((token) => `${block.command}\n${output}`.toLowerCase().includes(token));
 }
 
 function capabilityResultLines(block: ReceiptBlock, resourceTokens: string[]): string[] {
@@ -462,7 +474,7 @@ export function pairJevEvidence(
       let score = 0;
       if (anchors.files.some((anchor) => lower.includes(anchor))) score = Math.max(score, 100);
       if (anchors.commands.some((anchor) => lower.includes(anchor))) score = Math.max(score, 100);
-      if (anchors.numbers.length && numbersIn(combined).some((n) => anchors.numbers.some((claim) => approxEq(n, claim)))) score = Math.max(score, 95);
+      if (anchors.numbers.length && numbersIn(combined).some((n) => anchors.numbers.some((claim) => approximatelyEqual(n, claim)))) score = Math.max(score, 95);
       if (stateSignature([span], combined)) score = Math.max(score, 90);
       const tokenHits = anchors.tokens.filter((token) => lower.includes(token)).length;
       if (tokenHits > 0) score = Math.max(score, 30 + Math.min(tokenHits, 5));
@@ -484,7 +496,7 @@ export function pairJevEvidence(
     for (const loose of parsed.loose) {
       const lower = loose.text.toLowerCase();
       const tokenHits = anchors.tokens.filter((token) => lower.includes(token)).length;
-      const numberHit = anchors.numbers.length > 0 && numbersIn(loose.text).some((n) => anchors.numbers.some((claim) => approxEq(n, claim)));
+      const numberHit = anchors.numbers.length > 0 && numbersIn(loose.text).some((n) => anchors.numbers.some((claim) => approximatelyEqual(n, claim)));
       if (tokenHits === 0 && !numberHit) continue;
       candidates.push({
         claimIndex,
@@ -531,12 +543,14 @@ function quoted(value: string, cap = 220): string {
  * semantic summary is involved: every field comes from a bounded regex/parser.
  */
 export function digestJevReceipts(
-  receipts: string,
+  receipts: ReceiptInput,
   spans: ClaimSpan[],
   budgetBytes: number = JEV_COMPRESSED_EVIDENCE_BUDGET_BYTES,
 ): JevEvidenceSelection {
+  const lineCount = typeof receipts === "string" ? (receipts ? receipts.split(/\r?\n/).length : 0) :
+    receipts.reduce((count, item) => count + (item.kind === "tool" ? 1 + (item.output?.split(/\r?\n/).length ?? 0) : item.text.split(/\r?\n/).length), 0);
   if (spans.length === 0 || budgetBytes <= 0) {
-    return { text: "", bytes: 0, retainedLines: 0, elidedLines: receipts ? receipts.split(/\r?\n/).length : 0 };
+    return { text: "", bytes: 0, retainedLines: 0, elidedLines: lineCount };
   }
   const incapability = spans.some((span) => span.reasons.includes("incapability"));
   const anchors = evidenceAnchors(spans);
@@ -549,11 +563,12 @@ export function digestJevReceipts(
     const output = block.output.join("\n");
     const combined = `${block.command}\n${output}`;
     const exitMatches = [...output.matchAll(/\bexit(?:ed)?(?:\s+with)?(?:\s+code)?\s*[:=]?\s*(-?\d+)\b/gi)];
-    const exitCode = exitMatches.length ? Number.parseInt(exitMatches.at(-1)![1]!, 10) : undefined;
+    const exitCode = block.exitCode ?? (exitMatches.length ? Number.parseInt(exitMatches.at(-1)![1]!, 10) : undefined);
     const passed = maximumCounter(output, "passed");
     const failed = maximumCounter(output, "failed");
     let outcome: "pass" | "fail" | "unknown" = "unknown";
-    if (exitCode !== undefined) outcome = exitCode === 0 ? "pass" : "fail";
+    if (block.outcome) outcome = block.outcome;
+    else if (exitCode !== undefined) outcome = exitCode === 0 ? "pass" : "fail";
     else if ((failed ?? 0) > 0 || /(^|\n)\s*(?:FAIL|✗|×)\b/m.test(output)) outcome = "fail";
     else if (passed !== undefined || /(^|\n)\s*(?:PASS|✓)\b/m.test(output)) outcome = "pass";
     const lower = combined.toLowerCase();
@@ -575,7 +590,7 @@ export function digestJevReceipts(
     if (capability) score += 1000;
     if (mentions.length) score += 100;
     if (stateSignature(spans, combined)) score += 80;
-    if (anchors.numbers.length && numbersIn(combined).some((n) => anchors.numbers.some((claim) => approxEq(n, claim)))) score += 70;
+    if (anchors.numbers.length && numbersIn(combined).some((n) => anchors.numbers.some((claim) => approximatelyEqual(n, claim)))) score += 70;
     const fields = [
       ...(capability && isCapabilityLookup(block, lookupTools) ? [`tool=${quoted(block.tool, 120)}`] : []),
       `command=${quoted(block.command)}`,
@@ -597,8 +612,7 @@ export function digestJevReceipts(
     facts.push({ text: line.text.replace(/^([A-Z_]+)/, (prefix) => prefix.toLowerCase()), score, index: line.index, sourceLines: 1 });
   }
 
-  const lineCount = receipts.split(/\r?\n/).length;
-  const header = `receipt_outcomes source_lines=${receipts ? lineCount : 0} commands=${parsed.blocks.length}`;
+  const header = `receipt_outcomes source_lines=${lineCount} commands=${parsed.blocks.length}`;
   const noLookup = incapability && !parsed.blocks.some((block) => isCapabilityLookup(block, lookupTools))
     ? "no capability lookup ran this session" : "";
   const kept: typeof facts = [];

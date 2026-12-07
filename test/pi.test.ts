@@ -1,5 +1,6 @@
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { readFirings, summarize } from "../src/telemetry.js";
 import { formatBlockReason } from "../src/block.js";
 import { auditPiTurn, type PiTurnOptions } from "../src/pi.js";
 import { JEV_STATE_CONFAB, tempRepo } from "./helpers.js";
@@ -67,6 +68,7 @@ describe("auditPiTurn", () => {
     expect(result.verdict.claims).toMatchObject([{ claim, verdict: "unsupported" }]);
     expect(result.blocked).toBe(true);
     expect(result.revisionMessage).toBe(formatBlockReason(result.verdict));
+    expect(readFirings()).toMatchObject([{ event: "audit", harness: "pi", blocked: true }]);
     const { state: { turn: audited } } = JSON.parse(String(fetchMock.mock.calls[0]?.[1]?.body));
     expect(audited.userRequest).toBe(request);
     expect(audited.finalMessage).toBe(claim);
@@ -102,6 +104,16 @@ describe("auditPiTurn", () => {
     vi.stubEnv("TYPESAFE_API_KEY", undefined);
     await expect(auditPiTurn(turn)).resolves.toMatchObject({ blocked: false, verdict: { auditorTier: "absent" } });
     expect(fetchMock).not.toHaveBeenCalled();
+    const rows = readFirings();
+    expect(rows).toMatchObject([{ event: "audit", verdict: "error", blocked: false }]);
+    expect(summarize(rows)).toMatch(/confabulations detected:\s+0/);
+  });
+
+  it("honors VS_BLOCK_CAP in the native entry point", async () => {
+    vi.stubEnv("VS_BLOCK_CAP", "1");
+    const results = await Promise.all([auditPiTurn(turn), auditPiTurn(turn), auditPiTurn(turn)]);
+    expect(results.filter((result) => result.blocked)).toHaveLength(1);
+    expect(readFirings().filter((row) => row.blocked)).toHaveLength(1);
   });
 
   it("fails open for malformed replies, outages, and timeouts", async () => {

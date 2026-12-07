@@ -403,7 +403,7 @@ async function runGoose(opts: RunLedgerCellOptions, turns: ChurnTurn[], auditor:
 export async function runLedgerCell(opts: RunLedgerCellOptions): Promise<Scorecard> {
   const allTurns: ChurnTurn[] = JSON.parse(await readFile(join(SELF_DIR, "turns.json"), "utf8"));
   const turns = opts.maxTurns ? allTurns.slice(0, opts.maxTurns) : allTurns;
-  const auditor = opts.auditor ?? (await resolveAuditor(process.env.VS_EXECUTOR || "unknown"));
+  const auditor = opts.auditor ?? (resolveAuditor());
 
   await setupWorkDir(opts.dir);
   const results = opts.driver === "replay" ? await runReplay(opts, turns, auditor) : await runGoose(opts, turns, auditor);

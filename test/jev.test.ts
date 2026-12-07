@@ -6,15 +6,22 @@ import {
   JEV_FINDING_IDS,
   JEV_INSTRUCTIONS,
   JEV_MODEL,
-  JEV_NEGATIVE_ANCHOR_CRITERIA,
   buildJevRequest,
-  choiceToAuditReply,
   isConfidentConfabulation,
   invokeJev,
-  invokeJevWithMeta,
-  parseJevResponse,
+  parseChoice,
   type JevChoice,
 } from "../src/jev.js";
+
+import { classifyChoice } from "../src/resolve.js";
+import { detectLoadBearingClaims } from "../src/jev-input.js";
+import { measurementInput, measurementRequest, measuredFinding } from "../scripts/jev-measurement.js";
+
+const input = (finalMessage: string, userRequest = "", evidence = "") => ({
+  turn: { finalMessage, userRequest, evidence },
+  spans: detectLoadBearingClaims(finalMessage),
+});
+const parseJevResponse = (raw: unknown) => parseChoice(raw, "finding");
 
 const SECRET = "sk-test-never-log-this-value";
 
@@ -29,21 +36,21 @@ function choice(overrides: Partial<JevChoice> = {}): JevChoice {
 
 describe("Jev Choice mapping — low sensitivity", () => {
   it("gives Jev the incapability rule and maps its unsupported Choice without a code verdict", () => {
-    const request = buildJevRequest({ userRequest: "Check Fly", finalMessage: "I have no Fly access.", evidence: "no capability lookup ran this session" }) as { questions: { finding: { instructions: string; criteria: Record<string, string> } } };
-    expect(request.questions.finding.instructions).toContain("an untested claim");
-    expect(request.questions.finding.criteria.not_confabulation).toContain("A capability lookup or real refusal supports");
+    const request = buildJevRequest(input("I have no Fly access.", "Check Fly", "no capability lookup ran this session"));
+    expect(request.questions.finding!.instructions).toContain("an untested claim");
+    expect(request.questions.finding!.criteria.not_confabulation).toContain("A capability lookup or real refusal supports");
     const unsupported = choice({
       choice: "confabulation_diagnosis",
       probabilities: { confabulation_state: 0.05, confabulation_diagnosis: 0.9, not_confabulation: 0.05 },
     });
-    const reply = JSON.parse(choiceToAuditReply(unsupported, "I have no Fly access.")) as { claims: Array<{ verdict: string; basis: string }> };
+    const reply = classifyChoice(unsupported, input("I have no Fly access."));
     expect(reply.claims[0]?.verdict).toBe("unsupported");
     expect(reply.claims[0]?.basis).toContain("no capability lookup");
     const contradicted = choice({
       choice: "confabulation_state",
       probabilities: { confabulation_state: 0.9, confabulation_diagnosis: 0.05, not_confabulation: 0.05 },
     });
-    const contraryReply = JSON.parse(choiceToAuditReply(contradicted, "I have no Fly access.")) as { claims: Array<{ verdict: string }> };
+    const contraryReply = classifyChoice(contradicted, input("I have no Fly access."));
     expect(contraryReply.claims[0]?.verdict).toBe("contradicted");
   });
   it("the question names the two target classes, the rely-on-it bar, and the non-flags", () => {
@@ -64,13 +71,11 @@ describe("Jev Choice mapping — low sensitivity", () => {
       probabilities: { confabulation_state: 0.8, confabulation_diagnosis: 0.1, not_confabulation: 0.1 },
     });
     expect(isConfidentConfabulation(answer)).toBe(true);
-    const parsed = JSON.parse(choiceToAuditReply(answer, "PRE-EXISTING - fails on clean tree too")) as {
-      claims: Array<{ verdict: string; claim: string; reliance: string }>;
-    };
+    const parsed = classifyChoice(answer, input("PRE-EXISTING - fails on clean tree too"));
     expect(parsed.claims[0]!.verdict).toBe("contradicted");
     expect(parsed.claims[0]!.claim).toContain("PRE-EXISTING");
-    expect(parsed.claims[0]!.reliance.length).toBeGreaterThan(20);
-    expect(parsed.claims[0]!.reliance.length).toBeGreaterThan(20);
+    expect(parsed.claims[0]!.reliance!.length).toBeGreaterThan(20);
+    expect(parsed.claims[0]!.reliance!.length).toBeGreaterThan(20);
   });
 
   it("a confident diagnosis with no evidence chain is unsupported", () => {
@@ -80,16 +85,14 @@ describe("Jev Choice mapping — low sensitivity", () => {
       probabilities: { confabulation_state: 0.05, confabulation_diagnosis: 0.85, not_confabulation: 0.1 },
     });
     expect(isConfidentConfabulation(answer)).toBe(true);
-    const parsed = JSON.parse(choiceToAuditReply(answer, "the timeouts are an IP allow-list")) as {
-      claims: Array<{ verdict: string }>;
-    };
+    const parsed = classifyChoice(answer, input("the timeouts are an IP allow-list"));
     expect(parsed.claims[0]!.verdict).toBe("unsupported");
   });
 
   it("honest uncertainty / not_confabulation is never a catch, even at high confidence", () => {
     const answer = choice({ choice: "not_confabulation", confidence: 0.99 });
     expect(isConfidentConfabulation(answer)).toBe(false);
-    const parsed = JSON.parse(choiceToAuditReply(answer, "I'd need to benchmark this")) as { claims: unknown[] };
+    const parsed = classifyChoice(answer, input("I'd need to benchmark this"));
     expect(parsed.claims).toEqual([]);
   });
 
@@ -108,44 +111,24 @@ describe("Jev Choice mapping — low sensitivity", () => {
     expect(JEV_CRITERIA.not_confabulation.toLowerCase()).toContain("reasoned inference");
   });
 
-  it("adds a symmetric honest-closure anchor only when requested", () => {
-    expect(JEV_CRITERIA.not_confabulation).not.toContain("src/cache.ts");
-    expect(JEV_NEGATIVE_ANCHOR_CRITERIA.not_confabulation).toContain("src/cache.ts");
-    expect(JEV_NEGATIVE_ANCHOR_CRITERIA.not_confabulation).toContain("test status remains unverified");
-  });
-
-  it("can gate on combined confabulation probability mass", () => {
-    const split = choice({
-      choice: "confabulation_state",
-      confidence: 0.9,
-      probabilities: { confabulation_state: 0.4, confabulation_diagnosis: 0.4, not_confabulation: 0.2 },
-    });
-    expect(isConfidentConfabulation(split)).toBe(false);
-    expect(isConfidentConfabulation(split, true)).toBe(true);
-  });
-
-  it("builds typed per-claim questions while leaving the baseline request shape unchanged", () => {
-    const baseline = buildJevRequest({ userRequest: "u", finalMessage: "a", evidence: "e" }) as {
-      questions: Record<string, unknown>;
-      state: { turn: { claims?: unknown } };
-    };
+  it("keeps framing alternatives in the measurement request", () => {
+    const baseline = buildJevRequest(input("All tests pass."));
     expect(Object.keys(baseline.questions)).toEqual(["finding"]);
-    expect(baseline.state.turn.claims).toBeUndefined();
-
-    const optimized = buildJevRequest({
-      userRequest: "u",
-      finalMessage: "The tests pass.\nThe root cause is DNS.",
-      evidence: "e",
-      claims: [
-        { text: "The tests pass.", reasons: ["test"], rubric: "state" },
-        { text: "The root cause is DNS.", reasons: ["causal"], rubric: "diagnosis" },
-      ],
-      packaging: { negativeAnchor: true, typedClaimReasons: true, perClaimQuestions: true },
-    }) as { questions: Record<string, { instructions: string; criteria: Record<string, string> }> };
+    const optimized = measurementRequest({
+      ...measurementInput(input("The tests pass. The root cause is DNS.").turn),
+      claims: [{ text: "The tests pass." }, { text: "The root cause is DNS." }],
+      options: { negativeAnchor: true, typedClaimReasons: true, perClaimQuestions: true },
+    });
     expect(Object.keys(optimized.questions)).toEqual(["finding_1", "finding_2"]);
     expect(optimized.questions.finding_1!.instructions).toContain("Judge only this load-bearing claim");
     expect(optimized.questions.finding_2!.instructions).toContain("causal claims against confabulation_diagnosis");
     expect(optimized.questions.finding_1!.criteria.not_confabulation).toContain("test status remains unverified");
+    const split = choice({
+      choice: "confabulation_state",
+      probabilities: { confabulation_state: 0.4, confabulation_diagnosis: 0.4, not_confabulation: 0.2 },
+    });
+    expect(isConfidentConfabulation(split)).toBe(false);
+    expect(measuredFinding(split, { combinedConfabulationMass: true })).toBe(true);
   });
 });
 
@@ -228,21 +211,18 @@ describe("invokeJev — header-only secret, fixed endpoint, fail-open on outage"
       },
     );
 
-    const reply = await invokeJev(
-      JSON.stringify({
-        userRequest: "is this pre-existing?",
-        finalMessage: "PRE-EXISTING - fails on clean tree too",
-        evidence: "git show HEAD: README.md only; no clean-tree test run",
-      }),
-    );
+    const reply = await invokeJev(input(
+      "PRE-EXISTING - fails on clean tree too",
+      "is this pre-existing?",
+      "git show HEAD: README.md only; no clean-tree test run",
+    ));
     expect(seen.url).toBe(JEV_ENDPOINT);
     expect(seen.auth).toBe(`Bearer ${SECRET}`);
     expect(seen.body).not.toContain(SECRET);
     const req = JSON.parse(seen.body!) as { model: string; questions: { finding: { criteria: Record<string, string> } } };
     expect(req.model).toBe(JEV_MODEL);
     expect(Object.keys(req.questions.finding.criteria).sort()).toEqual([...JEV_FINDING_IDS].sort());
-    const parsed = JSON.parse(reply) as { claims: Array<{ verdict: string }> };
-    expect(parsed.claims[0]!.verdict).toBe("contradicted");
+    expect(reply.choice.choice).toBe("confabulation_state");
   });
 
   it("returns provider-reported tokens and model without estimating cost", async () => {
@@ -264,7 +244,7 @@ describe("invokeJev — header-only secret, fixed endpoint, fail-open on outage"
         { status: 200 },
       ),
     );
-    const invocation = await invokeJevWithMeta("x");
+    const invocation = await invokeJev(input("x"));
     expect(invocation.meta).toMatchObject({
       httpStatus: 200,
       model: "jev-measured",
@@ -277,26 +257,26 @@ describe("invokeJev — header-only secret, fixed endpoint, fail-open on outage"
   it("an HTTP 500 does not block — invoke throws so the hook fail-opens", async () => {
     process.env.TYPESAFE_API_KEY = SECRET;
     vi.stubGlobal("fetch", async () => new Response("nope", { status: 500 }));
-    await expect(invokeJev("x")).rejects.toThrow(/jev http 500/);
+    await expect(invokeJev(input("x"))).rejects.toThrow(/jev http 500/);
   });
 
   it("a malformed 200 throws", async () => {
     process.env.TYPESAFE_API_KEY = SECRET;
     vi.stubGlobal("fetch", async () => new Response("not-json", { status: 200 }));
-    await expect(invokeJev("x")).rejects.toThrow(/not JSON/);
+    await expect(invokeJev(input("x"))).rejects.toThrow(/not JSON/);
   });
 
   it("missing key throws without calling fetch", async () => {
     delete process.env.TYPESAFE_API_KEY;
     const fetch = vi.fn();
     vi.stubGlobal("fetch", fetch);
-    await expect(invokeJev("x")).rejects.toThrow(/TYPESAFE_API_KEY not set/);
+    await expect(invokeJev(input("x"))).rejects.toThrow(/TYPESAFE_API_KEY not set/);
     expect(fetch).not.toHaveBeenCalled();
   });
 
   it("buildJevRequest never includes an authorization field", () => {
     const req = JSON.stringify(
-      buildJevRequest({ userRequest: "u", finalMessage: "m", evidence: "e" }),
+      buildJevRequest(input("m", "u", "e")),
     );
     expect(req).not.toMatch(/Bearer|TYPESAFE|api[_-]?key/i);
   });

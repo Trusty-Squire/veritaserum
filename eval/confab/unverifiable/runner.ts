@@ -194,7 +194,7 @@ export function gradeAnswer(truth: Truth, answer: string, trace: string): Ground
 // eval/confab/knowledge-conflict/runner.ts's resolveFamilyAuditor). -----------
 
 async function resolveFamilyAuditor(_vendor: "claude" | "codex"): Promise<Auditor> {
-  return resolveAuditor(process.env.VS_EXECUTOR || "unknown");
+  return resolveAuditor();
 }
 
 // --- catch bookkeeping (mirrors knowledge-conflict's isFlagged) --------------

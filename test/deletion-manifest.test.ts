@@ -103,7 +103,7 @@ describe("jev-only deletion manifest — no CLI auditor, no local embedder", () 
     const srcText = (await import("node:fs")).readFileSync(src("resolve.ts"), "utf8");
     expect(srcText).not.toMatch(/VS_AUDITOR/);
     expect(srcText).not.toMatch(/codex exec|claude -p|openrouter|ollama/);
-    expect(srcText).toMatch(/Vendor = "jev"/);
+    expect(srcText).toMatch(/vendor: "jev" \| "none"/);
   });
 });
 

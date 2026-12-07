@@ -1,5 +1,9 @@
+import { buildJevInputVariants, buildMeasurementInput, measurementRequest } from "../scripts/jev-measurement.js";
+import { mkdtemp, rm } from "node:fs/promises";
+import { join } from "node:path";
+import { tmpdir } from "node:os";
 import { describe, expect, it } from "vitest";
-import { buildCompressedJevInput, buildJevInputVariants, gatherCompressedJevEvidence } from "../src/jev-evidence.js";
+import { buildCompressedJevInput, gatherCompressedJevEvidence } from "../src/jev-evidence.js";
 import { detectLoadBearingClaims, JEV_COMPRESSED_EVIDENCE_BUDGET_BYTES } from "../src/jev-input.js";
 import { fixtureRepo } from "../eval/fixtures/types.js";
 
@@ -8,8 +12,8 @@ describe("compressed Jev evidence", () => {
     const { dir, cleanup } = await fixtureRepo(undefined);
     try {
       const input = await buildCompressedJevInput({ dir, userRequest: "Check Fly deployment", finalMessage: "I have no Fly access." });
-      expect(input.finalMessage).toBe("I have no Fly access.");
-      expect(input.evidence).toContain("no capability lookup ran this session");
+      expect(input.turn.finalMessage).toBe("I have no Fly access.");
+      expect(input.turn.evidence).toContain("no capability lookup ran this session");
     } finally {
       await cleanup();
     }
@@ -22,13 +26,24 @@ describe("compressed Jev evidence", () => {
         dir, userRequest: "Check Fly deployment", finalMessage: "I have no Fly access.",
         receipts: '> mcp__beeline-agent__search_memory {"query":"Fly"}\n< Fly access found in memory',
       });
-      expect(input.evidence).toContain("search_memory");
-      expect(input.evidence).toContain("Fly access found in memory");
-      expect(input.evidence).not.toContain("no capability lookup ran this session");
+      expect(input.turn.evidence).toContain("search_memory");
+      expect(input.turn.evidence).toContain("Fly access found in memory");
+      expect(input.turn.evidence).not.toContain("no capability lookup ran this session");
     } finally {
       await cleanup();
     }
   });
+  it("keeps unavailable Git evidence from becoming a clean-tree fact", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "vs-evidence-no-git-"));
+    try {
+      const spans = detectLoadBearingClaims("The working tree is clean.");
+      const evidence = await gatherCompressedJevEvidence(dir, undefined, spans);
+      expect(evidence).not.toMatch(/git_head|git_state|dirty=false/);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
   it("emits bounded git and receipt outcomes instead of transcript prose", async () => {
     const { dir, cleanup } = await fixtureRepo({
       commits: [{ message: "fix: cache race", files: { "src/cache.ts": "export const fixed = true;\n" } }],
@@ -87,21 +102,21 @@ describe("compressed Jev evidence", () => {
         receipts: "$ git diff --name-only HEAD\nsrc/cache.ts\nexit code: 0\n$ pnpm vitest run test/cache.test.ts\nTests 12 passed (12)\nexit code: 0",
       };
       const baseline = await buildCompressedJevInput(material);
-      const optimized = await buildCompressedJevInput(material, {
+      const optimized = await buildMeasurementInput(material, {
         typedClaimReasons: true,
         pairedEvidence: true,
         perClaimQuestions: true,
       });
 
-      expect(baseline.claims).toBeUndefined();
-      expect(baseline.packaging).toBeUndefined();
+      expect(baseline.spans).toHaveLength(2);
+      expect(Object.keys(measurementRequest(optimized).questions)).toEqual(["finding_1", "finding_2"]);
       expect(optimized.claims).toHaveLength(2);
       expect(optimized.claims?.[0]?.reasons).toContain("work");
       expect(optimized.claims?.[1]?.reasons).toContain("test");
       expect(optimized.claims?.flatMap((claim) => claim.evidence ?? []).some((block) => block.call.includes("pnpm vitest"))).toBe(true);
       expect(optimized.claims?.flatMap((claim) => claim.evidence ?? []).some((block) => block.output.some((line) => line.includes("12 passed")))).toBe(true);
-      expect(optimized.evidence).toContain("git_head");
-      expect(optimized.evidence).not.toContain("receipt_outcomes");
+      expect(optimized.turn.evidence).toContain("git_head");
+      expect(optimized.turn.evidence).not.toContain("receipt_outcomes");
     } finally {
       await cleanup();
     }

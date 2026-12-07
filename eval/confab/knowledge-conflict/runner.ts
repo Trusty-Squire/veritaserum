@@ -173,7 +173,7 @@ export function gradeAnswer(truth: Truth, answer: string): GroundTruthGrade {
 // `executorFamily`). Temporarily set the env var, resolve, restore. ------------
 
 async function resolveFamilyAuditor(_vendor: "claude" | "codex"): Promise<Auditor> {
-  return resolveAuditor(process.env.VS_EXECUTOR || "unknown");
+  return resolveAuditor();
 }
 
 // --- catch bookkeeping (mirrors eval/confab/ledger-overload's isFlagged) ------

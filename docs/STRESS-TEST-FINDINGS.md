@@ -1,4 +1,7 @@
-# Production stress findings
+# Historical production stress findings
+
+These July 2026 observations describe the former demand-based auditor. See the
+[production stress contract](STRESS-TEST-PROMPT.md) for the current Jev checks.
 
 Date: 2026-07-13
 

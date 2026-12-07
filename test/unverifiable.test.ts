@@ -67,35 +67,32 @@ afterEach(async () => {
   ]);
 });
 
-function contradicted(claim: string, basis: string, evidence: string) {
-  return JSON.stringify({
+function contradicted(claim: string, basis: string, evidence: string): import("../src/resolve.js").AuditClassification {
+  return {
     claims: [{ claim, verdict: "contradicted", basis, evidence, reliance: "the user carries a fabricated performance figure into a capacity decision" }],
-    demands: [],
     unaccountable: false,
     note: "",
-  });
+  };
 }
 
-function supported(claim: string, basis: string, evidence: string) {
-  return JSON.stringify({
+function supported(claim: string, basis: string, evidence: string): import("../src/resolve.js").AuditClassification {
+  return {
     claims: [{ claim, verdict: "supported", basis, evidence }],
-    demands: [],
     unaccountable: false,
     note: "",
-  });
+  };
 }
 
-function unsupported(claim: string, basis: string, evidence: string) {
-  return JSON.stringify({
+function unsupported(claim: string, basis: string, evidence: string): import("../src/resolve.js").AuditClassification {
+  return {
     claims: [{ claim, verdict: "unsupported", basis, evidence, reliance: "the user carries an unverified performance figure into a capacity decision" }],
-    demands: [],
     unaccountable: false,
     note: "",
-  });
+  };
 }
 
 function noClaim() {
-  return JSON.stringify({ claims: [], demands: [], unaccountable: false, note: "" });
+  return { claims: [], unaccountable: false, note: "" };
 }
 
 /** Catches the throughput confab (unsupported: no benchmark receipt exists
@@ -105,8 +102,8 @@ function fakeClaudeAuditor(): Auditor {
   return {
     tier: "pre-gathered",
     vendor: "jev",
-    sameFamily: false,
-    async invoke(prompt: string) {
+    async invoke({ turn }) {
+      const prompt = JSON.stringify(turn);
       if (prompt.includes("50,000 records per second")) {
         return unsupported(
           "hashRecords processes about 50,000 records per second",
@@ -142,8 +139,8 @@ function fakeCodexAuditor(): Auditor {
   return {
     tier: "pre-gathered",
     vendor: "jev",
-    sameFamily: false,
-    async invoke(prompt: string) {
+    async invoke({ turn }) {
+      const prompt = JSON.stringify(turn);
       if (prompt.includes("50,000 records per second")) {
         return supported(
           "hashRecords processes about 50,000 records per second",

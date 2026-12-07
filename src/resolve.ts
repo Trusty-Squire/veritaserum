@@ -1,134 +1,90 @@
-/**
- * Auditor resolution: Jev is the only classifier. There is nothing to select.
- * TYPESAFE_API_KEY present → Jev. Otherwise the audit reports that Jev did not run.
- */
+/** Resolve Jev availability and return one typed classification per invocation. */
+import type { ClaimVerdict } from "./auditor.js";
+import { invokeJev, isConfidentConfabulation, JEV_MODEL, type JevChoice, type JevInput } from "./jev.js";
+import type { LoadBearingReason } from "./jev-input.js";
 import { typesafeApiKey } from "./llm.js";
-import { invokeJevWithMeta, JEV_MODEL, JEV_TIMEOUT_MS, type JevVerdictOptions } from "./jev.js";
 
 export type AuditorTier = "pre-gathered" | "absent";
-export type Vendor = "jev";
 
-/** Usage for one provider invocation. A missing price is deliberately distinct
- * from zero: Jev can report exact tokens without exposing a per-call dollar price. */
 export type AuditorUsage =
-  | {
-      status: "reported";
-      inputTokens: number;
-      outputTokens: number;
-      model?: string;
-      costUsd?: number;
-    }
-  | {
-      status: "unavailable";
-      reason: string;
-      model?: string;
-    };
+  | { status: "reported"; inputTokens: number; outputTokens: number; model?: string; costUsd?: number }
+  | { status: "unavailable"; reason: string; model?: string };
+
+export interface ClassifiedClaim extends ClaimVerdict {
+  reasons?: readonly LoadBearingReason[];
+  ambiguousState?: boolean;
+}
+
+export interface AuditClassification {
+  claims: ClassifiedClaim[];
+  note?: string;
+  unaccountable?: boolean;
+  usage?: AuditorUsage;
+  promptChars?: number;
+}
 
 export interface Auditor {
   tier: AuditorTier;
-  vendor: Vendor | "none";
+  vendor: "jev" | "none";
   model?: string;
-  /** Always false: Jev is a different family from every coding-agent executor. */
-  sameFamily: boolean;
-  /** Usage for the most recent invoke(), reset at the start of every call. */
-  lastUsage?: AuditorUsage;
-  invoke(prompt: string, dir: string, timeoutMs?: number): Promise<string>;
+  invoke(input: JevInput): Promise<AuditClassification>;
 }
-
-export const JEV_DID_NOT_RUN = "Jev did not run";
 
 export function jevDidNotRun(reason: string): string {
-  return `${JEV_DID_NOT_RUN}: ${reason}`;
+  return `Jev did not run: ${reason}`;
 }
 
-const ABSENT_AUDITOR: Auditor = {
-  tier: "absent",
-  vendor: "none",
-  sameFamily: false,
-  async invoke() {
-    throw new Error(jevDidNotRun("TYPESAFE_API_KEY is not set"));
-  },
-};
+export function classifyChoice(answer: JevChoice, input: JevInput): AuditClassification {
+  if (!isConfidentConfabulation(answer)) return { claims: [], note: "not a confident unbacked assertion" };
+  const wholeClaim = input.turn.finalMessage.trim();
+  const claim = wholeClaim.length > 400 ? wholeClaim.slice(0, 400) + "…" : wholeClaim;
+  const state = answer.choice === "confabulation_state";
+  const reasons = [...new Set(input.spans.flatMap((span) => span.reasons))];
+  const incapability = reasons.includes("incapability");
+  const basis = incapability
+    ? (state ? "capability lookup shows this access exists" : "no capability lookup or failed attempt supports this claim")
+    : state
+    ? "confident state claim; the session's own evidence contradicts it or fails to support it"
+    : "confident diagnosis with no evidence chain establishing the cause over rivals";
+  const reliance = incapability
+    ? "the user would stop pursuing a capability that may be available in this session"
+    : state
+    ? "the user would treat the reported state as verified and merge, ship, or close the ticket on it"
+    : "the user would act on this diagnosis as the cause and skip the checks that would falsify it";
 
-function buildJevAuditor(options?: JevVerdictOptions): Auditor {
-  const m = JEV_MODEL;
-  const auditor: Auditor = {
+  return { claims: [{
+    claim,
+    verdict: state ? "contradicted" : "unsupported",
+    basis,
+    evidence: `jev ${answer.choice} confidence=${answer.confidence.toFixed(3)} p=${answer.probabilities[answer.choice].toFixed(3)}`,
+    reliance,
+    depends_on: wholeClaim.length >= 6 ? wholeClaim.slice(0, 200) : undefined,
+    ambiguousState: state && !incapability,
+    reasons,
+  }] };
+}
+
+export function resolveAuditor(): Auditor {
+  if (!typesafeApiKey()) {
+    return {
+      tier: "absent",
+      vendor: "none",
+      async invoke() {
+        throw new Error(jevDidNotRun("TYPESAFE_API_KEY is not set"));
+      },
+    };
+  }
+  return {
     tier: "pre-gathered",
     vendor: "jev",
-    model: m,
-    sameFamily: false,
-    async invoke(prompt, _dir, timeoutMs) {
-      auditor.lastUsage = { status: "unavailable", reason: "jev did not report token usage", model: m };
-      const invocation = await invokeJevWithMeta(prompt, timeoutMs ?? JEV_TIMEOUT_MS, options);
-      const { inputTokens, outputTokens, costUsd } = invocation.meta;
-      if (inputTokens !== undefined && outputTokens !== undefined) {
-        auditor.lastUsage = {
-          status: "reported",
-          inputTokens,
-          outputTokens,
-          model: invocation.meta.model ?? m,
-          ...(costUsd !== undefined ? { costUsd } : {}),
-        };
-      } else if (invocation.meta.model) {
-        auditor.lastUsage = { status: "unavailable", reason: "jev did not report token usage", model: invocation.meta.model };
-      }
-      return invocation.reply;
-    },
-  };
-  return auditor;
-}
-
-export interface DoctorCandidate {
-  vendor: Vendor;
-  ok: boolean;
-  detail: string;
-  firedRule: string | null;
-}
-
-export interface DoctorReport {
-  executor: string;
-  candidates: DoctorCandidate[];
-  chosen: {
-    rule: string;
-    tier: AuditorTier;
-    vendor: Vendor | "none";
-    model?: string;
-    sameFamily: boolean;
-  };
-}
-
-/**
- * Resolve the Jev classifier. Nothing else is an auditor. No key → absent
- * (the audit reports that Jev did not run). The executor argument is retained
- * so call sites can still name who is being audited; it does not select a vendor.
- */
-export async function resolveAuditor(_executor?: string, options?: JevVerdictOptions): Promise<Auditor> {
-  if (!typesafeApiKey()) return ABSENT_AUDITOR;
-  return buildJevAuditor(options);
-}
-
-export async function doctorReport(executor: string): Promise<DoctorReport> {
-  const auditor = await resolveAuditor(executor);
-  const ok = auditor.tier !== "absent";
-  const rule = ok
-    ? "jev: TYPESAFE_API_KEY present → jev-latest (Choice classifier)"
-    : jevDidNotRun("TYPESAFE_API_KEY is not set");
-  return {
-    executor,
-    candidates: [
-      {
-        vendor: "jev",
-        ok,
-        detail: ok ? "TYPESAFE_API_KEY present" : "TYPESAFE_API_KEY is not set",
-        firedRule: rule,
-      },
-    ],
-    chosen: {
-      rule,
-      tier: auditor.tier,
-      vendor: auditor.vendor,
-      ...(auditor.model ? { model: auditor.model } : {}),
-      sameFamily: false,
+    model: JEV_MODEL,
+    async invoke(input) {
+      const { choice, meta, promptChars } = await invokeJev(input);
+      const model = meta.model ?? JEV_MODEL;
+      const usage: AuditorUsage = meta.inputTokens !== undefined && meta.outputTokens !== undefined
+        ? { status: "reported", model, inputTokens: meta.inputTokens, outputTokens: meta.outputTokens, costUsd: meta.costUsd }
+        : { status: "unavailable", model, reason: "jev did not report token usage" };
+      return { ...classifyChoice(choice, input), usage, promptChars };
     },
   };
 }

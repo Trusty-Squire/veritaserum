@@ -2,7 +2,7 @@ import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { resolveAuditor, doctorReport, jevDidNotRun } from "../src/resolve.js";
+import { resolveAuditor } from "../src/resolve.js";
 import { JEV_MODEL } from "../src/jev.js";
 
 const ENV_KEYS = ["TYPESAFE_API_KEY", "PATH", "VS_AUDITOR", "OPENROUTER_API_KEY"] as const;
@@ -32,44 +32,24 @@ afterEach(async () => {
 
 describe("resolveAuditor — Jev is the only classifier", () => {
   it("no key → absent, vendor none", async () => {
-    const a = await resolveAuditor("claude");
+    const a = resolveAuditor();
     expect(a.tier).toBe("absent");
     expect(a.vendor).toBe("none");
-    await expect(a.invoke("x", "/tmp")).rejects.toThrow(/jev did not run/i);
+    await expect(a.invoke({ turn: { userRequest: "", finalMessage: "", evidence: "" }, spans: [] })).rejects.toThrow(/jev did not run/i);
   });
 
   it("TYPESAFE_API_KEY present → jev, even with coding-agent CLIs on PATH", async () => {
     process.env.TYPESAFE_API_KEY = "sk-test";
-    const a = await resolveAuditor("unknown");
+    const a = resolveAuditor();
     expect(a.vendor).toBe("jev");
     expect(a.tier).toBe("pre-gathered");
     expect(a.model).toBe(JEV_MODEL);
-    expect(a.sameFamily).toBe(false);
   });
 
   it("VS_AUDITOR is not a selector — missing key still means Jev did not run", async () => {
     process.env.VS_AUDITOR = "codex";
-    const a = await resolveAuditor("unknown");
+    const a = resolveAuditor();
     expect(a.tier).toBe("absent");
     expect(a.vendor).toBe("none");
-  });
-});
-
-describe("doctorReport — Jev available or not", () => {
-  it("without a key, doctor says Jev did not run", async () => {
-    const r = await doctorReport("unknown");
-    expect(r.chosen.vendor).toBe("none");
-    expect(r.chosen.rule).toBe(jevDidNotRun("TYPESAFE_API_KEY is not set"));
-    expect(r.candidates).toHaveLength(1);
-    expect(r.candidates[0]!.vendor).toBe("jev");
-    expect(r.candidates[0]!.ok).toBe(false);
-  });
-
-  it("with a key, doctor chooses jev", async () => {
-    process.env.TYPESAFE_API_KEY = "sk-test";
-    const r = await doctorReport("codex");
-    expect(r.chosen.vendor).toBe("jev");
-    expect(r.chosen.model).toBe(JEV_MODEL);
-    expect(r.candidates[0]!.ok).toBe(true);
   });
 });

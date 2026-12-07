@@ -8,7 +8,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { tempRepo, JEV_STATE_CONFAB } from "./helpers.js";
 import { runAudit } from "../src/run-audit.js";
-import { loadSessionWarnings, type AuditJob } from "../src/audit-runner.js";
+import { type AuditJob } from "../src/audit-runner.js";
+import { loadSessionWarnings } from "../src/feedback.js";
 import { readFirings } from "../src/telemetry.js";
 
 const ENV_KEYS = [

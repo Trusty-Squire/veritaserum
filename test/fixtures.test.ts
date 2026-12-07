@@ -49,9 +49,8 @@ function fakeAuditor(reply: string): Auditor {
   return {
     tier,
     vendor: "jev",
-    sameFamily: false,
     async invoke() {
-      return reply;
+      return JSON.parse(reply);
     },
   };
 }

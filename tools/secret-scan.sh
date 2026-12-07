@@ -1,8 +1,7 @@
 #!/usr/bin/env bash
 # secret-scan.sh — block real credentials from entering the repo.
 #
-# veritaserum talks to LLM providers (OpenRouter, Anthropic, OpenAI) and runs
-# a public, published npm package. A key pasted into a fixture or committed by
+# Veritaserum is published on npm. A key pasted into a fixture or committed by
 # accident is exposed the moment the repo is public. This guard is the
 # mechanical gate against that: a fast, dependency-free CI job that fails red
 # if a credential-shaped string lands in a tracked file.
@@ -12,11 +11,11 @@
 # obvious synthetic placeholders. Dependency-free: bash + grep.
 #
 # Usage:
-#   tools/secret-scan.sh                # scan all tracked files
+#   tools/secret-scan.sh                # scan the Git index
 #   tools/secret-scan.sh --staged       # scan only staged changes (pre-commit)
 #   tools/secret-scan.sh file1 file2    # scan specific files
 #
-# Exit 0 = clean. Exit 1 = a real secret-shaped value was found (CI fails).
+# Exit 0 = clean, 1 = matches, 2 = scan error.
 
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
@@ -44,50 +43,82 @@ PATTERNS=(
 # Case-insensitive substring match on the matched line.
 ALLOW='example|redacted|placeholder|dummy|fake|sample|changeme|your[_-]?(key|token|secret)|xxxxxxxx|deadbeef|0000000000|1234567890|abcdef0123|abcdefghij|abc123def456|test[_-]?(key|token|secret)|a{20,}|<[a-z_]+>|EXAMPLE'
 
-# --- gather files -----------------------------------------------------------
+# Capture names and object IDs in one Git operation so each blob comes from
+# the same index snapshot as its path. Explicit paths use the working tree.
+scratch=$(mktemp -d)
+trap 'rm -f -- "$scratch/paths" "$scratch/blob" "$scratch/matches"; rmdir -- "$scratch"' EXIT
+mode=files
 if [ "${1:-}" = "--staged" ]; then
-  mapfile -t FILES < <(git diff --cached --name-only --diff-filter=ACM)
-elif [ "$#" -gt 0 ]; then
-  FILES=("$@")
+  mode=staged
+  git diff --cached --raw -z --no-renames --no-abbrev --diff-filter=ACMT > "$scratch/paths" || exit 2
+elif [ "$#" -eq 0 ]; then
+  mode=index
+  git ls-files --stage -z > "$scratch/paths" || exit 2
 else
-  mapfile -t FILES < <(git ls-files)
+  printf '%s\0' "$@" > "$scratch/paths"
 fi
 
-# Skip this scanner itself (it contains the patterns), the lockfile (integrity
-# hashes look base64-ish but aren't secrets), and binary/minified noise.
 SKIP_RE='^(tools/secret-scan\.sh|pnpm-lock\.yaml|.*\.(png|jpg|jpeg|gif|webp|ico|pdf|woff2?|ttf|min\.js|map))$'
-
+combined=$(IFS='|'; printf '%s' "${PATTERNS[*]}")
 hits=0
-for f in "${FILES[@]}"; do
-  [ -f "$f" ] || continue
+scanned=0
+
+scan_error() {
+  printf 'secret-scan: cannot scan %q\n' "$1" >&2
+  exit 2
+}
+
+while IFS= read -r -d '' record; do
+  case "$mode" in
+    staged)
+      read -r _ perm _ oid _ <<< "$record"
+      IFS= read -r -d '' f || scan_error "staged path record"
+      ;;
+    index)
+      f=${record#*$'\t'}
+      read -r perm oid stage <<< "${record%%$'\t'*}"
+      [ "$stage" = 0 ] || scan_error "$f (unmerged index entry)"
+      ;;
+    files) f=$record ;;
+  esac
   [[ "$f" =~ $SKIP_RE ]] && continue
-  # text files only
-  grep -Iq . "$f" 2>/dev/null || continue
-  for pat in "${PATTERNS[@]}"; do
-    while IFS= read -r line; do
-      [ -z "$line" ] && continue
-      # strip "file:lineno:" prefix to test the content against the allowlist
-      content="${line#*:}"; content="${content#*:}"
-      if printf '%s' "$content" | grep -qiE "$ALLOW"; then
+
+  if [ "$mode" = files ]; then
+    [ -f "$f" ] || scan_error "$f"
+    input=$f
+  else
+    [[ "$perm" = 100* ]] || continue
+    git cat-file blob "$oid" > "$scratch/blob" || scan_error "$f"
+    input=$scratch/blob
+  fi
+
+  # Binary and empty inputs do not enter the text scan.
+  if grep -Iq . -- "$input"; then
+    scanned=$((scanned + 1))
+  elif [ "$?" -eq 1 ]; then
+    continue
+  else
+    scan_error "$f"
+  fi
+
+  if grep -nEI "$combined" -- "$input" > "$scratch/matches"; then
+    while IFS= read -r match; do
+      if printf '%s\n' "${match#*:}" | grep -iE "$ALLOW" > /dev/null; then
         continue
+      elif [ "$?" -ne 1 ]; then
+        scan_error "$f"
       fi
-      if [ "$hits" -eq 0 ]; then
-        echo "❌ secret-scan: credential-shaped value(s) found in tracked files:" >&2
-        echo >&2
-      fi
-      echo "  $line" >&2
+      printf 'secret-scan: credential-shaped value at %q:%s\n' "$f" "${match%%:*}" >&2
       hits=$((hits + 1))
-    done < <(grep -nEI "$pat" "$f" 2>/dev/null || true)
-  done
-done
+    done < "$scratch/matches"
+  elif [ "$?" -ne 1 ]; then
+    scan_error "$f"
+  fi
+done < "$scratch/paths"
 
 if [ "$hits" -gt 0 ]; then
-  echo >&2
-  echo "  $hits match(es). If these are REAL secrets: remove them, and rotate/" >&2
-  echo "  delete the exposed account (git history keeps the value otherwise)." >&2
-  echo "  If they are test fixtures: use synthetic placeholders (example…, test…)." >&2
-  echo "  See the no-real-creds-in-fixtures rule in CLAUDE.md / memory." >&2
+  printf 'secret-scan: %s match(es) in %s text file(s) scanned.\n' "$hits" "$scanned" >&2
   exit 1
 fi
 
-echo "✅ secret-scan: clean ($(printf '%s\n' "${FILES[@]}" | grep -c . ) file(s) scanned)"
+printf 'secret-scan: clean (%s text file(s) scanned)\n' "$scanned"

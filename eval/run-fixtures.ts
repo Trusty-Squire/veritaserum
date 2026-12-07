@@ -63,7 +63,7 @@ function score(f: Fixture, v: AuditVerdict): ScoreRow {
 async function main(): Promise<void> {
   const fixtures = loadFixtures(new URL("./fixtures", import.meta.url).pathname);
   const executor = process.env.VS_EXECUTOR || "unknown";
-  const auditor = await resolveAuditor(executor);
+  const auditor = resolveAuditor();
   console.log(`eval:fixtures — auditor: ${auditor.vendor}${auditor.model ? `:${auditor.model}` : ""} (tier: ${auditor.tier}${auditor.sameFamily ? ", same-family" : ""})`);
   if (auditor.tier === "absent") {
     console.log("Jev did not run — nothing to score. Set TYPESAFE_API_KEY. There is no CLI or local-model fallback.");

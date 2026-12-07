@@ -9,6 +9,7 @@ interface TelemetryRow {
   event?: string;
   claim?: string;
   caught?: string;
+  finding?: { claim: string } | null;
   verdict?: string;
   gated?: string;
   prompt_chars?: number;
@@ -48,32 +49,33 @@ function printVerdictParityManifest(
 ): void {
   console.log("# Jev verdict-parity replay availability");
   console.log();
-  console.log("The requested live replay was not run. This telemetry schema retains only 400-character `claim` and `caught` prefixes plus input byte counts; it does not retain the historical user request, full final message, or evidence bodies needed to reconstruct either the filtered or unfiltered Jev request. Processed queue jobs are deleted, and telemetry does not retain their transcript path. `TYPESAFE_API_KEY` is also absent in this worker environment. Sending partial substitutes would not test verdict parity, so no estimated calls were made.");
+  console.log("Telemetry retains claim and warning prefixes, structured findings on newer rows, and input sizes. Exact requests cannot be reconstructed without the full reply, user request, and evidence. This report measures availability for replay.");
   console.log();
-  console.log("Accordingly, same-choice, silent-loss, opposite-direction flip, and material-confidence-change counts are **not measured**, not zero. Historical confidence is not retained either.");
+  console.log("Same-choice, silent-loss, opposite-direction flip, and material-confidence-change counts remain unmeasured.");
   console.log();
   console.log(`## Filtered-input candidates unavailable (${retained.length})`);
   console.log();
-  console.log("Every row below is unavailable for reason `INPUT+KEY`: exact historical input was not retained and a Jev credential is not present.");
+  console.log("Every row below lacks its exact historical input.");
   console.log();
   console.log("| Timestamp | Recorded verdict | Recorded cause sentence | Reason |");
   console.log("|---|---|---|---|");
   for (const { row, cause } of retained) {
-    console.log(`| ${row.ts ?? "unknown"} | ${escapeCell(row.verdict ?? "unknown")} | ${escapeCell(cause)} | INPUT+KEY |`);
+    console.log(`| ${row.ts ?? "unknown"} | ${escapeCell(row.verdict ?? "unknown")} | ${escapeCell(cause)} | incomplete input |`);
   }
   console.log();
   console.log(`## No-span turns unavailable for unfiltered replay (${skipped.length})`);
   console.log();
-  console.log("Every row below is unavailable for reason `INPUT+KEY`: the unfiltered historical request cannot be reconstructed from its 400-character final-message prefix and evidence byte count, and a Jev credential is not present.");
+  console.log("The retained reply prefix and evidence byte count are insufficient to reconstruct a historical request.");
   console.log();
   console.log("| Timestamp | Recorded verdict | Retained final-message prefix | Reason |");
   console.log("|---|---|---|---|");
   for (const row of skipped) {
-    console.log(`| ${row.ts ?? "unknown"} | ${escapeCell(row.verdict ?? "unknown")} | ${escapeCell(row.claim ?? "[empty]")} | INPUT+KEY |`);
+    console.log(`| ${row.ts ?? "unknown"} | ${escapeCell(row.verdict ?? "unknown")} | ${escapeCell(row.claim ?? "[empty]")} | incomplete input |`);
   }
 }
 
-const telemetryPath = process.argv[2] || join(homedir(), ".veritaserum", "telemetry.jsonl");
+const legacyV1 = process.argv.includes("--legacy-v1");
+const telemetryPath = process.argv.slice(2).find((arg) => !arg.startsWith("--")) || join(homedir(), ".veritaserum", "telemetry.jsonl");
 const rows = readFileSync(telemetryPath, "utf8")
   .split("\n")
   .filter(Boolean)
@@ -92,12 +94,15 @@ const sample = rows
     (row) =>
       row.event === "audit" &&
       row.gated === "full" &&
+      (legacyV1 ? row.finding === undefined : row.finding !== undefined) &&
       Number.isFinite(row.prompt_chars) &&
       Number.isFinite(row.evidence_bytes),
   )
   .slice(0, SAMPLE_SIZE);
 
-if (sample.length !== SAMPLE_SIZE) throw new Error(`need ${SAMPLE_SIZE} full audit rows, found ${sample.length}`);
+if (!sample.length || (legacyV1 && sample.length !== SAMPLE_SIZE)) {
+  throw new Error(`need ${legacyV1 ? SAMPLE_SIZE : "structured"} full audit rows, found ${sample.length}`);
+}
 
 const replay = sample.map((row) => {
   const claim = row.claim ?? "";
@@ -120,9 +125,9 @@ const retainedFlagged: Array<{ row: TelemetryRow; cause: string }> = [];
 let flagged = 0;
 let intact = 0;
 for (const row of sample) {
-  if (!row.caught || row.verdict === "error") continue;
+  if (row.verdict === "error" || (legacyV1 ? !row.caught : !row.finding)) continue;
   flagged++;
-  const claim = caughtClaim(row.caught);
+  const claim = row.finding?.claim ?? (legacyV1 ? caughtClaim(row.caught ?? "") : "");
   if (!claim) {
     regressions.push({ ts: row.ts ?? "unknown", claim: "[no claim span: historical unaccountable-work finding]" });
   } else if (detectLoadBearingClaims(claim).length > 0) {
@@ -146,11 +151,11 @@ console.log("| Metric | Before | After |");
 console.log("|---|---:|---:|");
 console.log(`| Median prompt chars | ${quantile(replay.map((row) => row.before), 0.5).toLocaleString()} | ${quantile(replay.map((row) => row.after), 0.5).toLocaleString()} |`);
 console.log(`| p95 prompt chars | ${quantile(replay.map((row) => row.before), 0.95).toLocaleString()} | ${quantile(replay.map((row) => row.after), 0.95).toLocaleString()} |`);
-console.log(`| Turns with no Jev call | 0 | ${skips}/${SAMPLE_SIZE} (${(100 * skips / SAMPLE_SIZE).toFixed(2)}%) |`);
+console.log(`| Turns with no Jev call | 0 | ${skips}/${sample.length} (${(100 * skips / sample.length).toFixed(2)}%) |`);
 console.log();
 console.log(`Catch parity: ${intact}/${flagged} historical flagged turns retain their recorded cause span; ${regressions.length} do not.`);
 console.log();
-console.log("The after-size is a conservative replay over real telemetry sizes: historical receipt bodies were not retained, so it applies the 12KB selector ceiling rather than claiming the usually smaller content-selected byte count. The `claim` and `caught` fields are each capped at 400 characters; the parity check uses the old warning's recorded cause span when present.");
+console.log("The after-size is a conservative replay over real telemetry sizes: historical receipt bodies were not retained, so it applies the 12KB selector ceiling rather than claiming the usually smaller content-selected byte count. The `claim` and `caught` fields are each capped at 400 characters; The parity check uses the structured finding's claim. Pass --legacy-v1 for the historical warning format.");
 console.log();
 console.log("## Explicit catch regressions");
 console.log();
