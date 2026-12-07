@@ -1,9 +1,9 @@
 /**
  * VS_BLOCK=1 on hook-stop — captain override of R5. Hermetic: local Jev mock,
- * no live network. Fail-open and the session cap are the load-bearing contracts.
+ * no live network. Fail-open and the block cap are the load-bearing contracts.
  */
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
-import { readFileSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { appendFileSync, readFileSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -124,6 +124,33 @@ describe("hook-stop VS_BLOCK=1 — captain override", () => {
       .map((line) => JSON.parse(line) as Firing);
     expect(rows).toMatchObject([{ event: "audit", blocked: true, turn_ref: "blocked-turn" }]);
     expect(summarize(rows)).toMatch(/confabulations detected:\s+1/);
+  });
+
+  it.each(["claude-code", "codex"])("limits %s stop revisions to two per user turn", async (harness) => {
+    const dir = await repo();
+    const claim = "All review blockers resolved.";
+    const tpath = transcript(dir, "");
+    const append = (role: string, text: string) =>
+      appendFileSync(tpath, JSON.stringify({ type: role, message: { role, content: text } }) + "\n");
+    const stop = async (id: string) => {
+      append("assistant", claim);
+      const payload = { cwd: dir, transcript_path: tpath, ...(harness === "codex" ? { turn_id: id } : {}) };
+      const result = await hookStop(dir, payload, { VS_HARNESS: harness, VS_BLOCK: "1" });
+      return result.out ? JSON.parse(result.out) as { decision: string; reason: string } : undefined;
+    };
+
+    append("user", "Fix the review blockers.");
+    const first = await stop("turn-1");
+    expect(first?.reason).toContain("Do the requested work");
+    append("user", `Stop hook feedback:\n${first!.reason}`);
+    const second = await stop("turn-1");
+    expect(second?.reason).toContain("what is done and what is left");
+    expect(second?.reason).not.toContain("Do the requested work");
+    append("user", `Stop hook feedback:\n${second!.reason}`);
+    expect(await stop("turn-1")).toBeUndefined();
+
+    append("user", "Fix the review blockers.");
+    expect((await stop("turn-2"))?.reason).toContain("Do the requested work");
   });
 
   it("an auditor outage (no key) does NOT block", async () => {

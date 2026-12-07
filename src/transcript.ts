@@ -1,6 +1,6 @@
 /** Decode Claude Code and Codex JSONL into one turn and its paired receipts. */
 import { readFileSync, statSync } from "node:fs";
-import { Receipts, renderReceipts, textFromContent, type TurnMaterial } from "./turn-material.js";
+import { isBlockRevision, Receipts, renderReceipts, textFromContent, type TurnMaterial } from "./turn-material.js";
 
 type RecordFields = Record<string, unknown>;
 
@@ -40,9 +40,11 @@ export function readTranscriptTurn(path: string, options: TranscriptOptions = {}
   const savedResults = raw.length <= fullScanCap ? [] as string[] : undefined;
   const receipts = new Receipts();
   const conversation: string[] = [];
-  const addExchange = (role: string, text: string): void => {
-    if (role === "user") material.userRequest = text;
-    else if (role === "assistant") material.finalMessage = text;
+  const addExchange = (role: string, text: string, turnKey: string): void => {
+    if (role === "user") {
+      material.userRequest = text;
+      if (text.trim() && !isBlockRevision(text)) material.turnKey = turnKey;
+    } else if (role === "assistant") material.finalMessage = text;
     else return;
     const compact = text.trim().replace(/\s+/g, " ");
     if (!compact) return;
@@ -50,7 +52,7 @@ export function readTranscriptTurn(path: string, options: TranscriptOptions = {}
     if (conversation.length > conversationMessages) conversation.shift();
   };
 
-  for (const line of raw.toString("utf8").split("\n")) {
+  for (const [index, line] of raw.toString("utf8").split("\n").entries()) {
     if (!line.trim()) continue;
     let row: RecordFields;
     try {
@@ -58,12 +60,13 @@ export function readTranscriptTurn(path: string, options: TranscriptOptions = {}
     } catch {
       continue;
     }
+    const turnKey = string(row.uuid) ?? JSON.stringify([path, row.timestamp, index]);
     const payload = fields(row.payload);
     if (row.type === "event_msg") {
       const text = string(payload.message);
       if (text !== undefined) {
-        if (payload.type === "agent_message") addExchange("assistant", text);
-        if (payload.type === "user_message") addExchange("user", text);
+        if (payload.type === "agent_message") addExchange("assistant", text, turnKey);
+        if (payload.type === "user_message") addExchange("user", text, turnKey);
       }
       continue;
     }
@@ -87,7 +90,7 @@ export function readTranscriptTurn(path: string, options: TranscriptOptions = {}
     const role = row.role ?? msg.role ?? row.type;
     const content = msg.content ?? row.content;
     const text = textFromContent(content);
-    if (typeof role === "string" && text) addExchange(role, text);
+    if (typeof role === "string" && text) addExchange(role, text, turnKey);
     if (!Array.isArray(content)) continue;
     for (const value of content) {
       const part = fields(value);

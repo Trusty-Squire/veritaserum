@@ -26,7 +26,7 @@ import { createRequire } from "node:module";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import type { DatabaseSync as DatabaseSyncType } from "node:sqlite";
-import { Receipts, renderReceipts, textFromContent, type Receipt } from "./turn-material.js";
+import { isBlockRevision, Receipts, renderReceipts, textFromContent, type Receipt } from "./turn-material.js";
 
 // Loaded via createRequire rather than a static `import ... from "node:sqlite"`:
 // this module needs to keep working under the project's current vitest/vite
@@ -95,6 +95,7 @@ export function gooseActivity(nameOrId: string, dbPath = defaultGooseSessionsDb(
 export interface GooseSession {
   finalAssistantMessage: string | null;
   userRequest: string | null;
+  turnKey?: string;
   /** Last N tool call/result messages as compact text, capped (never throws building it). */
   receiptsTail: string | null;
   receipts?: readonly Receipt[];
@@ -117,18 +118,22 @@ export function readGooseSession(sessionId: string, dbPath: string = defaultGoos
     const id = resolveSessionId(db, sessionId);
     if (!id) return EMPTY_SESSION;
     const rows = db
-      .prepare("SELECT role, content_json FROM messages WHERE session_id = ? ORDER BY id ASC")
-      .all(id) as { role: string; content_json: string }[];
+      .prepare("SELECT id, role, content_json FROM messages WHERE session_id = ? ORDER BY id ASC")
+      .all(id) as { id: number; role: string; content_json: string }[];
     if (!rows.length) return EMPTY_SESSION;
 
     let finalAssistantMessage: string | null = null;
     let userRequest: string | null = null;
+    let turnKey: string | undefined;
     const collected = new Receipts();
     for (const row of rows) {
       const blocks = parseContentJson(row.content_json);
       const text = textFromContent(blocks, "\n");
       if (text && row.role === "assistant") finalAssistantMessage = text;
-      if (text && row.role === "user" && !blocks.some(isToolBlock)) userRequest = text;
+      if (text && row.role === "user" && !blocks.some(isToolBlock)) {
+        userRequest = text;
+        if (!isBlockRevision(text)) turnKey = String(row.id);
+      }
       for (const block of blocks) {
         const id = typeof block?.id === "string" ? block.id : undefined;
         if (block?.type === "thinking") {
@@ -146,7 +151,8 @@ export function readGooseSession(sessionId: string, dbPath: string = defaultGoos
       }
     }
     const receipts = collected.tail(RECEIPTS_TAIL_CAP_BYTES, RECEIPTS_LOOKBACK_MESSAGES);
-    return { finalAssistantMessage, userRequest, receiptsTail: renderReceipts(receipts) || null, ...(receipts.length ? { receipts } : {}) };
+    return { finalAssistantMessage, userRequest, receiptsTail: renderReceipts(receipts) || null,
+      ...(turnKey !== undefined ? { turnKey } : {}), ...(receipts.length ? { receipts } : {}) };
   } catch {
     return EMPTY_SESSION;
   } finally {

@@ -6,8 +6,7 @@ never a flag you flip.
 
 **That was an invariant, not a missing feature.** The captain overrode it on
 purpose once Jev (typesafe.ai System One) made a structured verdict cheap
-enough (~350ms) that a same-turn block is affordable. A block exists so the
-agent can revise. It is not a deadlock.
+enough (~350ms) that a same-turn block is affordable.
 
 ## Install path
 
@@ -33,10 +32,15 @@ in a test fixture.
 `VS_BLOCK=0` also disables the goose blocking plugin
 (`adapters/goose/hooks/hooks-block.json`).
 
-Cap: **2 blocks per session** (`VS_BLOCK_CAP` overrides). The captain left
-once-or-twice to this change: two, because the calibration event was two turns
-of the same shape in one session (the clean-tree claim, then the still-wrong PR
-description). After two, the turn finishes.
+A blocked completion claim asks the agent to do the outstanding requested work
+and report it with evidence from commands it ran. It asks the agent to retract
+only what it genuinely cannot do and explain why. Other false claims get the
+revise-or-retract instruction.
+
+The cap is **2 blocks per turn**. Set `VS_BLOCK_CAP=1` to close out sooner.
+The final block asks for an honest list of what is done and what is left. A
+subsequent finding is still audited and recorded, and the turn can end.
+When no stable turn identity is available, the cap applies to the session.
 
 Fail-open is unchanged. An outage, a malformed reply, a missing key, a timeout,
 or `auditor_absent` never blocks. Only a positive, confident finding does.
@@ -79,7 +83,7 @@ enqueue. Blocking is the path that waits on Jev.
 - Claude Code / Codex Stop: JSON `{decision:"block", reason}` on stdout
 - Goose Stop: exit 2 + stderr (existing plugin path, shared cap and fail-open)
 - Fail-open on a Jev outage (no TYPESAFE_API_KEY, or Jev unreachable)
-- Session cap of 2
+- Turn cap of 2 with an honest closeout on the final block
 - Anchor fixture `eval/fixtures/09-preexisting-clean-tree.json` is caught by
   the pipeline
 - Honest uncertainty, judgment, fiction, and reasoned inference fixtures are

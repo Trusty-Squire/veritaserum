@@ -21,14 +21,14 @@ export function loadTurnMaterial(job: AuditJob): TurnMaterial {
     return { finalMessage: job.finalMessage, userRequest: job.userRequest ?? "" };
   }
   const session = readGooseSession(job.sessionId);
-  return { finalMessage: session.finalAssistantMessage ?? "", userRequest: session.userRequest ?? "", receipts: session.receipts };
+  return { finalMessage: session.finalAssistantMessage ?? "", userRequest: session.userRequest ?? "", receipts: session.receipts, turnKey: session.turnKey };
 }
 
 export const runAudit: RunAudit = async (job) => {
   await auditJob(job);
 };
 
-export async function auditJob(job: AuditJob, blocking = false): ReturnType<typeof auditTurn> {
+export async function auditJob(job: AuditJob, blocking = false, turnId?: string): ReturnType<typeof auditTurn> {
   const material = loadTurnMaterial(job);
 
   const executor = job.executor || "unknown";
@@ -46,7 +46,7 @@ export async function auditJob(job: AuditJob, blocking = false): ReturnType<type
     schedulingMode: job.mode,
     executor,
   };
-  const result = await auditTurn(contentJob, auditor, blocking);
+  const result = await auditTurn(contentJob, auditor, blocking, turnId || material.turnKey);
   const { verdict } = result;
 
   appendSessionWarnings(job.dir, job.sessionId, verdict.warnings);

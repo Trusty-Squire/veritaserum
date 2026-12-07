@@ -56,7 +56,7 @@ overrode it once Jev made a same-turn audit cheap enough (~350ms) to send a conf
 confabulation back for revision.
 
 ```
-VS_BLOCK=1    # on — block a confident confabulation, at most twice per session
+VS_BLOCK=1    # on — block a confident confabulation, at most twice per turn
 VS_BLOCK=0    # off (or unset) — warn-only, same as before
 ```
 

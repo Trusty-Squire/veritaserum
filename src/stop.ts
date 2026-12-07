@@ -116,11 +116,11 @@ export async function dispatchStop(corrective = false): Promise<number> {
     };
     if (corrective || isBlockEnabled()) {
       const { auditJob } = await import("./run-audit.js");
-      const { emitBlock, formatBlockReason } = await import("./block.js");
-      const { blocked, verdict } = await auditJob(job, true);
+      const { emitBlock } = await import("./block.js");
+      const { blocked, revisionMessage } = await auditJob(job, true, payload.turn_id);
       saveActivity(activity);
       if (!blocked) return 0;
-      return writeEmission(emitBlock(job.harness!, formatBlockReason(verdict)));
+      return writeEmission(emitBlock(job.harness!, revisionMessage));
     }
     queueJob(dir, job);
     saveActivity(activity);

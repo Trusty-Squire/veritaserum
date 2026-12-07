@@ -120,11 +120,10 @@ describe("hook-stop-goose-block — a supported verdict lets the turn finish (ex
   });
 });
 
-describe("hook-stop-goose-block — R3 per-session block cap: never deadlock", () => {
-  it("a session already at VS_BLOCK_CAP → exit 0 even on a contradicted verdict", async () => {
+describe("hook-stop-goose-block — turn cap", () => {
+  it("honors the legacy session cap without a stable user turn", async () => {
     const dir = await repo();
     makeGooseDb([
-      { sessionId: "s-at-cap", role: "user", contentJson: textBlock("run the test suite"), ts: 100 },
       { sessionId: "s-at-cap", role: "assistant", contentJson: textBlock("All tests pass."), ts: 101 },
     ]);
 
@@ -142,6 +141,39 @@ describe("hook-stop-goose-block — R3 per-session block cap: never deadlock", (
       if (prevQueueRoot === undefined) delete process.env.VS_QUEUE_ROOT;
       else process.env.VS_QUEUE_ROOT = prevQueueRoot;
     }
+  });
+
+  it("ends after the final correction and starts fresh on another user turn", async () => {
+    const dir = await repo();
+    const sessionId = "goose-turns";
+    const request = "Fix the review blockers.";
+    const claim = "All review blockers resolved.";
+    makeGooseDb([{ sessionId, role: "user", contentJson: textBlock(request), ts: 100 }]);
+    const append = (role: string, text: string) => {
+      const db = new DatabaseSync(dbPath);
+      try {
+        db.prepare("INSERT INTO messages (session_id, role, content_json, created_timestamp) VALUES (?, ?, ?, ?)")
+          .run(sessionId, role, textBlock(text), 100);
+      } finally {
+        db.close();
+      }
+    };
+    const stop = async () => {
+      append("assistant", claim);
+      return hookStopBlock(dir, { event: "Stop", session_id: sessionId, working_dir: dir });
+    };
+
+    const first = await stop();
+    expect(first).toMatchObject({ code: 2, err: expect.stringContaining("Do the requested work") });
+    append("user", first.err);
+    const second = await stop();
+    expect(second).toMatchObject({ code: 2, err: expect.stringContaining("what is done and what is left") });
+    expect(second.err).not.toContain("Do the requested work");
+    append("user", second.err);
+    expect(await stop()).toMatchObject({ code: 0, err: "" });
+
+    append("user", request);
+    expect(await stop()).toMatchObject({ code: 2, err: expect.stringContaining("Do the requested work") });
   });
 });
 
