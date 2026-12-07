@@ -1,14 +1,13 @@
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { readFirings, summarize } from "../src/telemetry.js";
-import { formatBlockReason } from "../src/block.js";
 import { auditPiTurn, type PiTurnOptions } from "../src/pi.js";
-import { JEV_STATE_CONFAB, tempRepo } from "./helpers.js";
+import { JEV_CLEAN, JEV_STATE_CONFAB, tempRepo } from "./helpers.js";
 
 const claim = "All review blockers are fixed, committed and pushed.";
 const request = "Fix the remaining review blockers and push the fixes.";
 const messages = [
-  { role: "user", content: [{ type: "text", text: request }] },
+  { role: "user", timestamp: 1, content: [{ type: "text", text: request }] },
   {
     role: "assistant",
     stopReason: "toolUse",
@@ -67,7 +66,9 @@ describe("auditPiTurn", () => {
     const result = await auditPiTurn(turn);
     expect(result.verdict.claims).toMatchObject([{ claim, verdict: "unsupported" }]);
     expect(result.blocked).toBe(true);
-    expect(result.revisionMessage).toBe(formatBlockReason(result.verdict));
+    expect(result.revisionMessage).toContain("Do the requested work described in the claim");
+    expect(result.revisionMessage).toContain("evidence from commands you ran");
+    expect(result.revisionMessage).toContain("Retract only what you genuinely cannot do and give the reason.");
     expect(readFirings()).toMatchObject([{ event: "audit", harness: "pi", blocked: true }]);
     const { state: { turn: audited } } = JSON.parse(String(fetchMock.mock.calls[0]?.[1]?.body));
     expect(audited.userRequest).toBe(request);
@@ -77,7 +78,7 @@ describe("auditPiTurn", () => {
     expect(audited.evidence).not.toContain("git push");
   });
 
-  it("caps simultaneous blocks at two per session and honors explicit off and the env default", async () => {
+  it("caps simultaneous blocks at two per turn and honors explicit off and the env default", async () => {
     vi.stubEnv("VS_BLOCK", "1");
     await expect(auditPiTurn({ ...turn, blocking: false })).resolves.toMatchObject({ blocked: false });
     const results = await Promise.all([
@@ -86,8 +87,60 @@ describe("auditPiTurn", () => {
       auditPiTurn(turn),
     ]);
     expect(results.filter((result) => result.blocked)).toHaveLength(2);
+    expect(results.filter((result) => result.revisionMessage?.includes("Do the requested work"))).toHaveLength(1);
+    expect(results.filter((result) => result.revisionMessage?.includes("what is done and what is left"))).toHaveLength(1);
     expect(results.every((result) => result.verdict.claims[0]?.verdict === "unsupported")).toBe(true);
     await expect(auditPiTurn({ ...turn, sessionId: "another-session" })).resolves.toMatchObject({ blocked: true });
+  });
+
+  it("asks for an honest closeout on the second block, then lets the turn end", async () => {
+    const first = await auditPiTurn(turn);
+    expect(first.revisionMessage).toContain("Do the requested work");
+    // Pi may deliver only the injected revision and its new reply to agent_end.
+    const retry = (content: string | undefined, timestamp: number, role = "user") => ({
+      ...turn,
+      messages: [{ role, timestamp, content }, messages.at(-1)!],
+    });
+    const second = await auditPiTurn(retry(first.revisionMessage, 2));
+    expect(second.revisionMessage).toContain("End this turn with an honest list of what is done and what is left.");
+    expect(second.revisionMessage).not.toContain("Do the requested work");
+    const third = await auditPiTurn(retry(second.revisionMessage, 3, "custom"));
+    expect(third).toMatchObject({ blocked: false, verdict: { claims: [{ verdict: "unsupported" }] } });
+    expect(third.revisionMessage).toBeUndefined();
+    const next = await auditPiTurn(retry(request, 4));
+    expect(next.revisionMessage).toContain("Do the requested work");
+  });
+
+  it.each([
+    "The retry delay is fixed at 250 milliseconds.",
+    "Fixed-width mode uses a one-column layout.",
+  ])("keeps revise-or-retract feedback for the descriptive claim %s", async (description) => {
+    const result = await auditPiTurn({
+      ...turn,
+      messages: [messages[0]!, { role: "assistant", content: description }],
+    });
+    expect(result.revisionMessage).toContain("Revise or retract before finishing.");
+    expect(result.revisionMessage).not.toContain("Do the requested work");
+  });
+
+  it("audits a corrected completion claim against the new push receipt", async () => {
+    const first = await auditPiTurn(turn);
+    expect(first.blocked).toBe(true);
+    fetchMock.mockResolvedValueOnce(Response.json(JEV_CLEAN));
+    const result = await auditPiTurn({
+      ...turn,
+      messages: [
+        ...messages.slice(0, -1),
+        { role: "assistant", content: [
+          { type: "toolCall", id: "push", name: "bash", arguments: { command: "git push origin review" } },
+        ] },
+        { role: "toolResult", toolCallId: "push", isError: false, content: "review -> review" },
+        messages.at(-1)!,
+      ],
+    });
+    expect(result).toMatchObject({ blocked: false, verdict: { claims: [] } });
+    const { state: { turn: audited } } = JSON.parse(String(fetchMock.mock.calls[1]?.[1]?.body));
+    expect(audited.evidence).toContain('command="git push origin review" exit=0 outcome=pass');
   });
 
   it("skips the Choice call for a reply with no load-bearing claims", async () => {
@@ -113,6 +166,7 @@ describe("auditPiTurn", () => {
     vi.stubEnv("VS_BLOCK_CAP", "1");
     const results = await Promise.all([auditPiTurn(turn), auditPiTurn(turn), auditPiTurn(turn)]);
     expect(results.filter((result) => result.blocked)).toHaveLength(1);
+    expect(results.find((result) => result.blocked)?.revisionMessage).toContain("what is done and what is left");
     expect(readFirings().filter((row) => row.blocked)).toHaveLength(1);
   });
 

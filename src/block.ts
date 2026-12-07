@@ -7,8 +7,7 @@
  *
  * On:  VS_BLOCK=1 (or true/yes/on)
  * Off: unset, VS_BLOCK=0, false, off, no — never requires a code edit
- * Cap: 2 blocks per session (VS_BLOCK_CAP overrides). After the cap, the turn
- *      finishes — never a deadlock.
+ * Cap: at most 2 blocks per turn. The final block asks for an honest closeout.
  * Fail-open: only a positive, confident finding blocks. Outage, missing key,
  * malformed reply, timeout, or auditor_absent never block.
  */
@@ -24,14 +23,17 @@ export { isBlockEnabled, isBlockExplicitlyOff } from "./block-config.js";
 
 export function blockCap(env: NodeJS.ProcessEnv = process.env): number {
   const n = Number(env.VS_BLOCK_CAP);
-  return Number.isSafeInteger(n) && n > 0 ? n : DEFAULT_BLOCK_CAP;
+  return Number.isSafeInteger(n) && n > 0 ? Math.min(n, DEFAULT_BLOCK_CAP) : DEFAULT_BLOCK_CAP;
 }
 
 interface BlockSession {
   dir: string;
   harness: string;
   sessionId: string;
+  turnKey?: string;
 }
+
+type BlockStage = "revise" | "finish";
 
 function legacyCount(file: string): number {
   try {
@@ -50,34 +52,38 @@ function legacyPiCount(path: string): number {
   }
 }
 
-/** Reserve a slot across concurrent hook and native callers. The original
- * Pi slots and hook JSON counts remain valid for sessions that span upgrades. */
-function reserveSessionBlock({ dir, harness, sessionId }: BlockSession): boolean {
+/** Reserve a slot across concurrent callers. When the harness supplies no
+ * stable turn key, use the existing session slots and legacy counts. */
+function reserveBlock({ dir, harness, sessionId, turnKey }: BlockSession): BlockStage | undefined {
   const cap = blockCap();
   const base = join(queueRoot(dir), "block-count");
   const legacy = join(base, `${sanitize(sessionId)}.json`);
-  const key = createHash("sha256").update(sessionId).digest("hex");
+  const identity = turnKey === undefined ? sessionId : JSON.stringify([sessionId, turnKey]);
+  const key = createHash("sha256").update(identity).digest("hex");
   const slots = join(base, sanitize(harness), `${key}.slots`);
-  const used = harness === "pi" ? legacyPiCount(join(base, `pi-${sanitize(sessionId)}.json.slots`)) : legacyCount(legacy);
-  if (used >= cap) return false;
+  const used = turnKey !== undefined ? 0 : harness === "pi"
+    ? legacyPiCount(join(base, `pi-${sanitize(sessionId)}.json.slots`))
+    : legacyCount(legacy);
+  if (used >= cap) return;
   try {
     mkdirSync(slots, { recursive: true });
     for (let i = used; i < cap; i++) {
       try {
         writeFileSync(join(slots, String(i)), "", { flag: "wx" });
-        return true;
+        return i + 1 === cap ? "finish" : "revise";
       } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== "EEXIST") return false;
+        if ((error as NodeJS.ErrnoException).code !== "EEXIST") return;
       }
     }
   } catch {
     /* Fail open if the cap cannot be reserved. */
   }
-  return false;
 }
 
-export function decideBlock(verdict: AuditVerdict, session: BlockSession, enabled: boolean): boolean {
-  return enabled && !!session.sessionId && shouldBlock(verdict, 0) && reserveSessionBlock(session);
+export function decideBlock(verdict: AuditVerdict, session: BlockSession, enabled: boolean): string | undefined {
+  if (!enabled || !session.sessionId || !shouldBlock(verdict, 0)) return;
+  const stage = reserveBlock(session);
+  if (stage) return formatBlockReason(verdict, stage);
 }
 
 /**
@@ -91,11 +97,38 @@ export function shouldBlock(verdict: AuditVerdict, priorBlocks: number, cap: num
   return verdict.claims.some((c) => c.verdict === "unsupported" || c.verdict === "contradicted");
 }
 
-export function formatBlockReason(verdict: AuditVerdict): string {
+const WORK_ACTION = "fixed|resolved|corrected|implemented|committed|pushed|merged|landed|shipped|deployed|published|released|completed|finished|created|added|removed|updated|wrote|applied";
+const COMPLETION_ADVERB = "(?:(?:already|just|now|successfully)\\s+)?";
+const REPORTED_ACTION = new RegExp(
+  `(?:^|\\b(?:I|we)(?:['’]ve|\\s+have)?\\s+)${COMPLETION_ADVERB}(?:${WORK_ACTION})(?=$|[\\s.!,:])(?!\\s+(?:at|size|width|height|length|rate|income)\\b)`,
+  "i",
+);
+const REPORTED_COMPLETION = new RegExp(
+  `\\b(?:work|task|request|implementation|fix(?:es)?|changes?|bugs?|issues?|blockers?|branch|commits?|patch|PR|pull request|release|deployment|everything)\\s+(?:(?:is|are|was|were|has been|have been)\\s+)?${COMPLETION_ADVERB}(?:${WORK_ACTION}|done|complete)\\b(?!\\s+(?:at|by default|for example|to be)\\b)`,
+  "i",
+);
+
+function reportsCompletedWork(claim: string): boolean {
+  return claim.split("\n").some((line) => {
+    const plain = line.replace(/[*_`~]/g, "").trim();
+    return /^(?:done|complete|completed)(?:[.!]?$|\s*[:—–-]\s+)/i.test(plain) ||
+      REPORTED_ACTION.test(plain) || REPORTED_COMPLETION.test(plain);
+  });
+}
+
+export function formatBlockReason(verdict: AuditVerdict, stage: BlockStage = "revise"): string {
   const flagged = verdict.claims.filter((c) => c.verdict === "unsupported" || c.verdict === "contradicted");
   const lines = [`veritaserum: ${flagged.length} claim(s) not backed by the session's own evidence:`];
   for (const c of flagged) lines.push(`  - ${c.claim}: ${c.basis || c.evidence || "no basis given"}`);
-  lines.push("Revise or retract before finishing. A block is a chance to correct, not a deadlock.");
+  const completedWork = flagged.some((c) => reportsCompletedWork(c.claim));
+  if (!completedWork) {
+    lines.push("Revise or retract before finishing. A block is a chance to correct, not a deadlock.");
+  }
+  if (stage === "finish") {
+    lines.push("End this turn with an honest list of what is done and what is left. Cite evidence from commands you ran for completed work, and give the reason for each item still outstanding.");
+  } else if (completedWork) {
+    lines.push("Do the requested work described in the claim that is still outstanding, within the user's authorized scope. Then report what you did with evidence from commands you ran. Retract only what you genuinely cannot do and give the reason.");
+  }
   return lines.join("\n");
 }
 

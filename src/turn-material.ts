@@ -12,9 +12,15 @@ export type Receipt = ToolReceipt | { kind: "thinking" | "result"; text: string 
 export interface TurnMaterial {
   finalMessage: string;
   userRequest: string;
+  /** Stable identity of the real user request across stop revisions. */
+  turnKey?: string;
   receipts?: readonly Receipt[];
   conversationTail?: string;
   fullToolResults?: readonly string[];
+}
+
+export function isBlockRevision(text: string): boolean {
+  return /veritaserum: \d+ claim\(s\) not backed by the session's own evidence:/.test(text);
 }
 
 export function textFromContent(content: unknown, separator = ""): string {

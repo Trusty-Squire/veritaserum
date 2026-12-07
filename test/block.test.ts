@@ -31,6 +31,7 @@ describe("VS_BLOCK off switch — no code edit required", () => {
   it("default cap is 2", () => {
     expect(blockCap({})).toBe(DEFAULT_BLOCK_CAP);
     expect(blockCap({ VS_BLOCK_CAP: "1" })).toBe(1);
+    expect(blockCap({ VS_BLOCK_CAP: "3" })).toBe(DEFAULT_BLOCK_CAP);
   });
 });
 

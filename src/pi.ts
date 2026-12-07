@@ -1,9 +1,9 @@
 /** Native stop audit for Pi extensions. The caller delivers any revision message. */
 import { auditTurn, type AuditJob, type AuditVerdict } from "./auditor.js";
-import { formatBlockReason, isBlockEnabled } from "./block.js";
+import { isBlockEnabled } from "./block.js";
 import { resolveAuditor } from "./resolve.js";
-import { randomUUID } from "node:crypto";
-import { Receipts, textFromContent } from "./turn-material.js";
+import { createHash, randomUUID } from "node:crypto";
+import { isBlockRevision, Receipts, textFromContent } from "./turn-material.js";
 
 export type { AuditVerdict, ClaimVerdict } from "./auditor.js";
 
@@ -42,16 +42,33 @@ function contentParts(content: unknown): readonly PiContentPart[] {
   return Array.isArray(content) ? content : [];
 }
 
-function turnMaterial(messages: readonly PiMessage[]): Pick<AuditJob, "finalMessage" | "userRequest" | "receipts"> {
+const PI_TURN_MARKER = "veritaserum (turn): ";
+
+function turnMaterial(messages: readonly PiMessage[]): Pick<AuditJob, "finalMessage" | "userRequest" | "receipts"> & { turnKey?: string } {
   const receipts = new Receipts();
   const bashCalls = new Set<string>();
   let finalMessage = "";
   let userRequest = "";
+  let turnKey: string | undefined;
 
   for (const message of messages) {
-    if (message.role === "user") {
-      userRequest = textFromContent(message.content, "\n");
-      finalMessage = "";
+    if (message.role === "user" || message.role === "custom") {
+      const text = textFromContent(message.content, "\n");
+      if (message.role === "user") {
+        userRequest = text;
+        finalMessage = "";
+      }
+      if (isBlockRevision(text)) {
+        // A continuation may deliver only the new messages to agent_end.
+        const marker = text.split("\n").find((line) => line.startsWith(PI_TURN_MARKER));
+        const previous = marker?.slice(PI_TURN_MARKER.length).trim();
+        if (previous && /^[0-9a-f]{64}$/.test(previous)) turnKey = previous;
+      } else if (message.role === "user") {
+        const timestamp = "timestamp" in message ? message.timestamp : undefined;
+        turnKey = typeof timestamp === "number" && Number.isFinite(timestamp)
+          ? createHash("sha256").update(JSON.stringify([timestamp, text])).digest("hex")
+          : undefined;
+      }
     } else if (message.role === "assistant") {
       const incomplete = message.stopReason === "error" || message.stopReason === "aborted";
       finalMessage = incomplete ? "" : textFromContent(message.content, "\n");
@@ -69,16 +86,19 @@ function turnMaterial(messages: readonly PiMessage[]): Pick<AuditJob, "finalMess
     }
   }
 
-  return { finalMessage, userRequest, receipts: receipts.tail(64 * 1024) };
+  return { finalMessage, userRequest, receipts: receipts.tail(64 * 1024), turnKey };
 }
 
-/** Audit the final assistant reply and return the existing block reason when revision is due. */
+/** Audit the final assistant reply and return a block reason when revision is due. */
 export async function auditPiTurn({ cwd, sessionId, messages, blocking }: PiTurnOptions): Promise<PiTurnResult> {
   const auditor = resolveAuditor();
-  const { verdict, blocked } = await auditTurn(
-    { dir: cwd, sessionId, turnRef: randomUUID(), ...turnMaterial(messages), harness: "pi" },
+  const { turnKey, ...material } = turnMaterial(messages);
+  const { verdict, blocked, revisionMessage } = await auditTurn(
+    { dir: cwd, sessionId, turnRef: randomUUID(), ...material, harness: "pi" },
     auditor,
     blocking ?? isBlockEnabled(),
+    turnKey,
   );
-  return blocked ? { verdict, blocked, revisionMessage: formatBlockReason(verdict) } : { verdict, blocked };
+  if (!blocked) return { verdict, blocked };
+  return { verdict, blocked, revisionMessage: turnKey ? `${revisionMessage}\n${PI_TURN_MARKER}${turnKey}` : revisionMessage };
 }

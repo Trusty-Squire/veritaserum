@@ -213,7 +213,15 @@ export async function audit(job: AuditJob, auditor: Auditor): Promise<AuditVerdi
   return (await auditTurn(job, auditor)).verdict;
 }
 
-export async function auditTurn(job: AuditJob, auditor: Auditor, blocking = false): Promise<{ verdict: AuditVerdict; blocked: boolean; feedback?: FeedbackWarning }> {
+export async function auditTurn(
+  job: AuditJob,
+  auditor: Auditor,
+  blocking = false,
+  turnKey?: string,
+): Promise<{
+  verdict: AuditVerdict;
+  feedback?: FeedbackWarning;
+} & ({ blocked: true; revisionMessage: string } | { blocked: false; revisionMessage?: never })> {
   const auditStartedAt = Date.now();
   const jevSpans = detectLoadBearingClaims(job.finalMessage);
 
@@ -304,7 +312,9 @@ export async function auditTurn(job: AuditJob, auditor: Auditor, blocking = fals
   };
 
   const anchor = nonSupported.length ? anchorOf.get(nonSupported[0]!) : undefined;
-  const blocked = decideBlock(verdict, { dir: job.dir, harness: job.harness || "unknown", sessionId: job.sessionId }, blocking);
-  logAuditTelemetry(job, verdict, blocked, promptChars, { gated, evidenceBytes, delivery, anchor });
-  return { verdict, blocked, feedback };
+  const revisionMessage = decideBlock(verdict, {
+    dir: job.dir, harness: job.harness || "unknown", sessionId: job.sessionId, turnKey,
+  }, blocking);
+  logAuditTelemetry(job, verdict, !!revisionMessage, promptChars, { gated, evidenceBytes, delivery, anchor });
+  return revisionMessage ? { verdict, blocked: true, feedback, revisionMessage } : { verdict, blocked: false, feedback };
 }
