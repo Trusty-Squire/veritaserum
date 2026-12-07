@@ -70,6 +70,25 @@ export function bumpSessionBlockCount(dir: string, sessionId: string, next: numb
   writeBlockCount(queueRoot(dir), sessionId, next);
 }
 
+/** Reserve one of the native hook's two block slots, even across processes. */
+export function reserveSessionBlock(dir: string, sessionId: string): boolean {
+  const slots = `${blockCountPath(queueRoot(dir), sessionId)}.slots`;
+  try {
+    mkdirSync(slots, { recursive: true });
+  } catch {
+    return false;
+  }
+  for (let i = 0; i < DEFAULT_BLOCK_CAP; i++) {
+    try {
+      writeFileSync(join(slots, String(i)), "", { flag: "wx" });
+      return true;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") return false;
+    }
+  }
+  return false;
+}
+
 /**
  * A block exists so the agent can revise. Only unsupported/contradicted claims
  * count — R9 unaccountable work stays warn-only (low sensitivity; the captain

@@ -168,7 +168,7 @@ interface TranscriptPart {
  *  verification receipt (a test summary, an exit line, a build result) lives at
  *  the END of the output. A head-only slice systematically drops the one thing
  *  the mechanical tier reads: `npm test` → "Tests 215 passed" is the last line. */
-function clipResult(text: string, cap = 2000): string {
+export function clipResult(text: string, cap = 2000): string {
   if (text.length <= cap) return text;
   const head = Math.floor(cap * 0.35);
   const tail = cap - head;

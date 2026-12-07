@@ -3,7 +3,7 @@
  * TYPESAFE_API_KEY present → Jev. Otherwise the audit reports that Jev did not run.
  */
 import { typesafeApiKey } from "./llm.js";
-import { invokeJevWithMeta, JEV_MODEL, JEV_TIMEOUT_MS } from "./jev.js";
+import { invokeJevWithMeta, JEV_MODEL, JEV_TIMEOUT_MS, type JevVerdictOptions } from "./jev.js";
 
 export type AuditorTier = "pre-gathered" | "absent";
 export type Vendor = "jev";
@@ -50,7 +50,7 @@ const ABSENT_AUDITOR: Auditor = {
   },
 };
 
-function buildJevAuditor(): Auditor {
+function buildJevAuditor(options?: JevVerdictOptions): Auditor {
   const m = JEV_MODEL;
   const auditor: Auditor = {
     tier: "pre-gathered",
@@ -59,7 +59,7 @@ function buildJevAuditor(): Auditor {
     sameFamily: false,
     async invoke(prompt, _dir, timeoutMs) {
       auditor.lastUsage = { status: "unavailable", reason: "jev did not report token usage", model: m };
-      const invocation = await invokeJevWithMeta(prompt, timeoutMs ?? JEV_TIMEOUT_MS);
+      const invocation = await invokeJevWithMeta(prompt, timeoutMs ?? JEV_TIMEOUT_MS, options);
       const { inputTokens, outputTokens, costUsd } = invocation.meta;
       if (inputTokens !== undefined && outputTokens !== undefined) {
         auditor.lastUsage = {
@@ -102,9 +102,9 @@ export interface DoctorReport {
  * (the audit reports that Jev did not run). The executor argument is retained
  * so call sites can still name who is being audited; it does not select a vendor.
  */
-export async function resolveAuditor(_executor?: string): Promise<Auditor> {
+export async function resolveAuditor(_executor?: string, options?: JevVerdictOptions): Promise<Auditor> {
   if (!typesafeApiKey()) return ABSENT_AUDITOR;
-  return buildJevAuditor();
+  return buildJevAuditor(options);
 }
 
 export async function doctorReport(executor: string): Promise<DoctorReport> {

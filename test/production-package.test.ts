@@ -69,6 +69,19 @@ afterAll(() => {
 });
 
 describe.sequential("packed production surfaces", () => {
+  it("exports the Pi stop audit from the installed package", async () => {
+    const result = await execa(process.execPath, ["--input-type=module", "-e", `
+      import { auditPiTurn } from "veritaserum/pi";
+      const result = await auditPiTurn({ cwd: process.cwd(), sessionId: "packed-pi", messages: [], blocking: true });
+      console.log(JSON.stringify(result));
+    `], {
+      cwd: join(prefix, "lib"),
+      env: { TYPESAFE_API_KEY: "", VS_TELEMETRY_PATH: join(scratch, "pi-telemetry.jsonl") },
+    });
+    expect(JSON.parse(result.stdout)).toMatchObject({ blocked: false, verdict: { auditorTier: "absent" } });
+    expect(existsSync(join(prefix, "lib", "node_modules", "veritaserum", "dist", "pi.d.ts"))).toBe(true);
+  });
+
   it("preserves documented Codex content and turn identity in the real queued job", async () => {
     const repo = await initRepo("codex-repo");
     const home = join(scratch, "codex-home");
