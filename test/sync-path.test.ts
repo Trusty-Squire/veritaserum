@@ -161,6 +161,34 @@ describe("hook-stop — enqueue (SPEC §2 sync step 3, payload parsing across ha
     expect(jobs[0]!.mode).toBe("live"); // VS_AUDIT_MODE unset → default live
   });
 
+  it("keeps Goose watermarks per resolved session and captures same-second appends", async () => {
+    const dir = await repo();
+    blockRunner(dir);
+    const dbPath = join(dir, "sessions.db");
+    const contentJson = JSON.stringify([{ type: "text", text: "All tests pass." }]);
+    makeGooseDb(dbPath, [
+      { sessionId: "id-a", role: "assistant", contentJson, ts: 1000 },
+      { sessionId: "id-b", role: "assistant", contentJson, ts: 1000 },
+    ]);
+    const db = new DatabaseSync(dbPath);
+    try {
+      db.exec("CREATE TABLE sessions (id TEXT, name TEXT, created_at INTEGER); INSERT INTO sessions VALUES ('id-a', 'named-a', 10)");
+      const stop = (session: string, turn_id: string) => hookStop(dir, {
+        session_id: session, turn_id, working_dir: dir,
+      }, { VS_GOOSE_SESSIONS_DB: dbPath });
+      await stop("named-a", "a-1");
+      await stop("id-a", "unchanged");
+      await stop("id-b", "b-1");
+      db.prepare("INSERT INTO messages (session_id, role, content_json, created_timestamp) VALUES (?, ?, ?, ?)").run("id-a", "assistant", contentJson, 1000);
+      await stop("id-a", "a-2");
+      expect(pendingJobs(dir).map((job) => [job.sessionId, job.turnRef])).toEqual([
+        ["id-a", "a-1"], ["id-b", "b-1"], ["id-a", "a-2"],
+      ]);
+    } finally {
+      db.close();
+    }
+  });
+
   it("Claude Code payload shape ({transcript_path, cwd, stop_hook_active}) → job enqueued", async () => {
     const dir = await repo();
     blockRunner(dir);
@@ -206,7 +234,7 @@ describe("hook-stop — R8 fail-open (any internal error → exit 0, telemetry e
     const dir = await repo();
     // working_dir as a JSON number (not a string) breaks node:path's resolve()
     // deep inside queueRoot() — a real, un-contrived internal failure, not a mock.
-    const r = await hookStop(dir, { working_dir: 12345 });
+    const r = await hookStop(dir, { working_dir: 12345, session_id: "invalid" });
     expect(r.code).toBe(0);
     expect(r.out).toBe("");
 

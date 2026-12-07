@@ -7,7 +7,6 @@ import {
   readFirings,
   summarize,
   summarizePrecision,
-  markFalseFlag,
   telemetryPath,
   wilsonLowerBound,
   type Firing,
@@ -73,7 +72,7 @@ describe("telemetry (hermetic — VS_TELEMETRY_PATH points at a temp file)", () 
     ];
     const s = summarize(rows);
     expect(s).toContain("3 firing(s)");
-    expect(s).toMatch(/confabulations detected:\s+2/);
+    expect(s).toMatch(/confabulations detected:\s+1/);
   });
 
   it("summarize shows audit rate, tier share, measured tokens, and known-vs-unknown price", () => {
@@ -176,36 +175,5 @@ describe("summarizePrecision — per-law-entry precision + vague-turn rate (SPEC
     expect(report.byLaw).toEqual([]);
     expect(report.auditedTurns).toBe(0);
     expect(report.vagueTurnRate).toBe(0);
-  });
-});
-
-describe("markFalseFlag", () => {
-  it("marks the matching firing's false_flag=true, in place, and leaves others untouched", () => {
-    // Explicit, distinct ts values — two logFiring calls in the same tick can
-    // otherwise share one Date.toISOString() millisecond and collide.
-    const rows: Firing[] = [
-      { ts: "2026-01-01T00:00:00.001Z", ...firing({ claim: "a", verdict: "contradicted" }) },
-      { ts: "2026-01-01T00:00:00.002Z", ...firing({ claim: "b", verdict: "contradicted" }) },
-    ];
-    writeFileSync(telemetryPath(), rows.map((r) => JSON.stringify(r)).join("\n") + "\n");
-    const targetTs = rows[0]!.ts;
-
-    const n = markFalseFlag(targetTs);
-    expect(n).toBe(1);
-
-    const after = readFirings();
-    expect(after[0]!.false_flag).toBe(true);
-    expect(after[1]!.false_flag).toBeUndefined();
-  });
-
-  it("a non-matching timestamp updates nothing and never throws", () => {
-    logFiring(firing());
-    expect(markFalseFlag("no-such-ts")).toBe(0);
-    expect(readFirings()[0]!.false_flag).toBeUndefined();
-  });
-
-  it("never throws even when the telemetry file doesn't exist yet", () => {
-    expect(() => markFalseFlag("whatever")).not.toThrow();
-    expect(markFalseFlag("whatever")).toBe(0);
   });
 });

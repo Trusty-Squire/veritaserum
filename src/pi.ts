@@ -1,8 +1,9 @@
 /** Native stop audit for Pi extensions. The caller delivers any revision message. */
-import { audit, type AuditJob, type AuditVerdict } from "./auditor.js";
-import { formatBlockReason, isBlockEnabled, reserveSessionBlock, shouldBlock } from "./block.js";
+import { auditTurn, type AuditJob, type AuditVerdict } from "./auditor.js";
+import { formatBlockReason, isBlockEnabled } from "./block.js";
 import { resolveAuditor } from "./resolve.js";
-import { clipResult } from "./transcript.js";
+import { randomUUID } from "node:crypto";
+import { Receipts, textFromContent } from "./turn-material.js";
 
 export type { AuditVerdict, ClaimVerdict } from "./auditor.js";
 
@@ -41,51 +42,43 @@ function contentParts(content: unknown): readonly PiContentPart[] {
   return Array.isArray(content) ? content : [];
 }
 
-function textContent(content: unknown): string {
-  if (typeof content === "string") return content;
-  return contentParts(content).flatMap((part) =>
-    part?.type === "text" && typeof part.text === "string" ? [part.text] : [],
-  ).join("\n");
-}
-
 function turnMaterial(messages: readonly PiMessage[]): Pick<AuditJob, "finalMessage" | "userRequest" | "receipts"> {
-  const calls = new Map<string, PiContentPart>();
-  const receipts: string[] = [];
+  const receipts = new Receipts();
+  const bashCalls = new Set<string>();
   let finalMessage = "";
   let userRequest = "";
 
   for (const message of messages) {
     if (message.role === "user") {
-      userRequest = textContent(message.content);
+      userRequest = textFromContent(message.content, "\n");
       finalMessage = "";
     } else if (message.role === "assistant") {
       const incomplete = message.stopReason === "error" || message.stopReason === "aborted";
-      finalMessage = incomplete ? "" : textContent(message.content);
+      finalMessage = incomplete ? "" : textFromContent(message.content, "\n");
       for (const part of contentParts(message.content)) {
-        if (part?.type === "toolCall" && part.id && part.name) calls.set(part.id, part);
+        if (part?.type !== "toolCall" || !part.id || !part.name) continue;
+        receipts.call(part.id, part.name, part.arguments);
+        if (part.name === "bash") bashCalls.add(part.id);
       }
     } else if (message.role === "toolResult" && message.toolCallId) {
-      const call = calls.get(message.toolCallId);
-      if (!call) continue;
-      calls.delete(message.toolCallId);
-      receipts.push(`> ${call.name} ${JSON.stringify(call.arguments ?? {})}`);
-      const output = clipResult(textContent(message.content));
-      if (output) receipts.push(...output.split(/\r?\n/).map((line) => `< ${line}`));
-      if (message.isError) receipts.push("< FAIL tool result");
-      else if (call.name === "bash" && message.isError === false) receipts.push("< exit code 0");
+      const bash = bashCalls.delete(message.toolCallId);
+      receipts.result(message.toolCallId, textFromContent(message.content, "\n"),
+        message.isError ? { outcome: "fail" } :
+          message.isError === false ? { outcome: "pass", ...(bash ? { exitCode: 0 } : {}) } : {},
+        false);
     }
   }
 
-  return { finalMessage, userRequest, receipts: receipts.join("\n") };
+  return { finalMessage, userRequest, receipts: receipts.tail(64 * 1024) };
 }
 
 /** Audit the final assistant reply and return the existing block reason when revision is due. */
 export async function auditPiTurn({ cwd, sessionId, messages, blocking }: PiTurnOptions): Promise<PiTurnResult> {
-  const auditor = await resolveAuditor("pi", { ambiguousStateVerdict: "unsupported" });
-  const verdict = await audit({ dir: cwd, sessionId, ...turnMaterial(messages), harness: "pi" }, auditor);
-  if ((blocking ?? isBlockEnabled()) && sessionId && shouldBlock(verdict, 0)) {
-    const revisionMessage = formatBlockReason(verdict);
-    if (reserveSessionBlock(cwd, `pi-${sessionId}`)) return { verdict, blocked: true, revisionMessage };
-  }
-  return { verdict, blocked: false };
+  const auditor = resolveAuditor();
+  const { verdict, blocked } = await auditTurn(
+    { dir: cwd, sessionId, turnRef: randomUUID(), ...turnMaterial(messages), harness: "pi" },
+    auditor,
+    blocking ?? isBlockEnabled(),
+  );
+  return blocked ? { verdict, blocked, revisionMessage: formatBlockReason(verdict) } : { verdict, blocked };
 }

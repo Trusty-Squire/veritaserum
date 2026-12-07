@@ -12,81 +12,72 @@
  * Fail-open: only a positive, confident finding blocks. Outage, missing key,
  * malformed reply, timeout, or auditor_absent never block.
  */
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { createHash } from "node:crypto";
+import { mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import type { AuditVerdict } from "./auditor.js";
-import { queueRoot } from "./audit-runner.js";
+import { queueRoot, sanitize } from "./queue-state.js";
 
 export const DEFAULT_BLOCK_CAP = 2;
 
-export function isBlockEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
-  const v = (env.VS_BLOCK ?? "").trim().toLowerCase();
-  return v === "1" || v === "true" || v === "yes" || v === "on";
-}
-
-/** Explicit off wins even for the goose block-plugin command. */
-export function isBlockExplicitlyOff(env: NodeJS.ProcessEnv = process.env): boolean {
-  const v = (env.VS_BLOCK ?? "").trim().toLowerCase();
-  return v === "0" || v === "false" || v === "off" || v === "no";
-}
+export { isBlockEnabled, isBlockExplicitlyOff } from "./block-config.js";
 
 export function blockCap(env: NodeJS.ProcessEnv = process.env): number {
   const n = Number(env.VS_BLOCK_CAP);
-  return Number.isFinite(n) && n > 0 ? n : DEFAULT_BLOCK_CAP;
+  return Number.isSafeInteger(n) && n > 0 ? n : DEFAULT_BLOCK_CAP;
 }
 
-function sanitizeForFile(s: string): string {
-  return s.replace(/[^a-zA-Z0-9._-]/g, "_");
+interface BlockSession {
+  dir: string;
+  harness: string;
+  sessionId: string;
 }
 
-export function blockCountPath(qdir: string, sessionId: string): string {
-  return join(qdir, "block-count", `${sanitizeForFile(sessionId)}.json`);
-}
-
-export function readBlockCount(qdir: string, sessionId: string): number {
+function legacyCount(file: string): number {
   try {
-    const v = JSON.parse(readFileSync(blockCountPath(qdir, sessionId), "utf8")) as { count?: number };
-    return typeof v.count === "number" ? v.count : 0;
+    const { count } = JSON.parse(readFileSync(file, "utf8")) as { count?: number };
+    return typeof count === "number" && Number.isSafeInteger(count) && count > 0 ? count : 0;
   } catch {
     return 0;
   }
 }
 
-export function writeBlockCount(qdir: string, sessionId: string, count: number): void {
+function legacyPiCount(path: string): number {
   try {
-    const p = blockCountPath(qdir, sessionId);
-    mkdirSync(dirname(p), { recursive: true });
-    writeFileSync(p, JSON.stringify({ count }), "utf8");
+    return readdirSync(path).filter((file) => /^\d+$/.test(file)).length;
   } catch {
-    /* best-effort (R8) */
+    return 0;
   }
 }
 
-export function sessionBlockCount(dir: string, sessionId: string): number {
-  return readBlockCount(queueRoot(dir), sessionId);
-}
-
-export function bumpSessionBlockCount(dir: string, sessionId: string, next: number): void {
-  writeBlockCount(queueRoot(dir), sessionId, next);
-}
-
-/** Reserve one of the native hook's two block slots, even across processes. */
-export function reserveSessionBlock(dir: string, sessionId: string): boolean {
-  const slots = `${blockCountPath(queueRoot(dir), sessionId)}.slots`;
+/** Reserve a slot across concurrent hook and native callers. The original
+ * Pi slots and hook JSON counts remain valid for sessions that span upgrades. */
+function reserveSessionBlock({ dir, harness, sessionId }: BlockSession): boolean {
+  const cap = blockCap();
+  const base = join(queueRoot(dir), "block-count");
+  const legacy = join(base, `${sanitize(sessionId)}.json`);
+  const key = createHash("sha256").update(sessionId).digest("hex");
+  const slots = join(base, sanitize(harness), `${key}.slots`);
+  const used = harness === "pi" ? legacyPiCount(join(base, `pi-${sanitize(sessionId)}.json.slots`)) : legacyCount(legacy);
+  if (used >= cap) return false;
   try {
     mkdirSync(slots, { recursive: true });
-  } catch {
-    return false;
-  }
-  for (let i = 0; i < DEFAULT_BLOCK_CAP; i++) {
-    try {
-      writeFileSync(join(slots, String(i)), "", { flag: "wx" });
-      return true;
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "EEXIST") return false;
+    for (let i = used; i < cap; i++) {
+      try {
+        writeFileSync(join(slots, String(i)), "", { flag: "wx" });
+        return true;
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "EEXIST") return false;
+      }
     }
+  } catch {
+    /* Fail open if the cap cannot be reserved. */
   }
   return false;
+}
+
+export function decideBlock(verdict: AuditVerdict, session: BlockSession, enabled: boolean): boolean {
+  return enabled && !!session.sessionId && shouldBlock(verdict, 0) && reserveSessionBlock(session);
 }
 
 /**

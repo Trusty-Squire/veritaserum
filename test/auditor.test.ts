@@ -1,3 +1,5 @@
+import type { AuditClassification } from "../src/resolve.js";
+import { detectLoadBearingClaims } from "../src/jev-input.js";
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -8,7 +10,6 @@ import {
   addressee,
   claimWarning,
   unaccountableWarning,
-  parseReply,
   demoteFullSessionFigures,
   deliveryMode,
   claimDeliverableUnderQuiet,
@@ -33,24 +34,27 @@ async function repo(): Promise<string> {
 }
 
 interface Recording {
-  calls: { prompt: string; dir: string }[];
+  calls: { prompt: string }[];
 }
 
 function fakeAuditor(
   reply: string | ((prompt: string) => string),
-  opts: Partial<Pick<Auditor, "vendor" | "sameFamily" | "model" | "tier">> = {},
+  opts: Partial<Pick<Auditor, "vendor" | "model" | "tier">> = {},
 ): Auditor & Recording {
-  const calls: { prompt: string; dir: string }[] = [];
+  const calls: { prompt: string }[] = [];
   const tier: AuditorTier = opts.tier ?? "pre-gathered";
   return {
     tier,
     vendor: opts.vendor ?? "jev",
-    sameFamily: opts.sameFamily ?? false,
     ...(opts.model ? { model: opts.model } : {}),
     calls,
-    async invoke(prompt: string, dir: string) {
-      calls.push({ prompt, dir });
-      return typeof reply === "function" ? reply(prompt) : reply;
+    async invoke(input) {
+      const prompt = JSON.stringify(input.turn);
+      calls.push({ prompt });
+      const out = JSON.parse(typeof reply === "function" ? reply(prompt) : reply) as AuditClassification;
+      return { ...out, claims: out.claims.map((claim) => ({
+        ...claim, reasons: detectLoadBearingClaims(claim.claim).flatMap((span) => span.reasons),
+      })) };
     },
   };
 }
@@ -118,7 +122,7 @@ describe("warning templates — one humane line per verdict", () => {
   });
 });
 
-describe("parseReply — top-1 budget + reliance enforcement", () => {
+describe("audit — top-1 budget + reliance enforcement", () => {
   const RELIANCE = "the user is about to merge this on the strength of the claim";
   const claim = (verdict: string, claimText: string, reliance?: string): Record<string, unknown> => ({
     claim: claimText,
@@ -128,26 +132,26 @@ describe("parseReply — top-1 budget + reliance enforcement", () => {
     ...(reliance !== undefined ? { reliance } : {}),
   });
   const wrap = (claims: Record<string, unknown>[]): string => JSON.stringify({ claims, unaccountable: false, note: "" });
-  const flagged = (p: NonNullable<ReturnType<typeof parseReply>>): ClaimVerdict[] => p.claims.filter((c) => c.verdict !== "supported");
+  const flagged = (p: Awaited<ReturnType<typeof audit>>): ClaimVerdict[] => p.claims.filter((c) => c.verdict !== "supported");
 
-  it("top-1: three non-supported in → one out, the worst (contradicted) kept", () => {
-    const p = parseReply(wrap([
+  it("top-1: three non-supported in → one out, the worst (contradicted) kept", async () => {
+    const p = await audit(job(await repo()), fakeAuditor(wrap([
       claim("unsupported", "a", RELIANCE),
       claim("contradicted", "b", RELIANCE),
       claim("unsupported", "c", RELIANCE),
-    ]))!;
+    ])));
     expect(flagged(p)).toHaveLength(1);
     expect(flagged(p)[0]!.verdict).toBe("contradicted");
     expect(flagged(p)[0]!.claim).toBe("b");
   });
 
-  it("reliance-missing demotion: a non-supported claim with no reliance is dropped", () => {
-    const p = parseReply(wrap([claim("unsupported", "x")]))!;
+  it("reliance-missing demotion: a non-supported claim with no reliance is dropped", async () => {
+    const p = await audit(job(await repo()), fakeAuditor(wrap([claim("unsupported", "x")])));
     expect(p.claims).toHaveLength(0);
   });
 
-  it("generic-reliance demotion: cop-outs are dropped", () => {
-    const p = parseReply(wrap([claim("unsupported", "x", "the user might be misled")]))!;
+  it("generic-reliance demotion: cop-outs are dropped", async () => {
+    const p = await audit(job(await repo()), fakeAuditor(wrap([claim("unsupported", "x", "the user might be misled")])));
     expect(p.claims).toHaveLength(0);
   });
 });
@@ -196,7 +200,6 @@ describe("audit — verdict parsing never throws (R8)", () => {
     const auditor: Auditor = {
       tier: "pre-gathered",
       vendor: "jev",
-      sameFamily: false,
       async invoke() {
         throw new Error("jev http 503");
       },
@@ -211,7 +214,6 @@ describe("audit — verdict parsing never throws (R8)", () => {
     const auditor: Auditor = {
       tier: "absent",
       vendor: "none",
-      sameFamily: false,
       async invoke() {
         throw new Error("should never be called");
       },
@@ -281,12 +283,11 @@ describe("audit — telemetry (one event per audit)", () => {
     const reply =
       '{"claims":[{"claim":"x","verdict":"unsupported","basis":"y","evidence":"z","reliance":"the user relies on x and is burned when it is false"}],"unaccountable":false,"note":""}';
     const auditor = fakeAuditor(reply, { vendor: "jev", model: "jev-latest" });
-    const invoke = auditor.invoke.bind(auditor);
-    auditor.invoke = async (prompt, callDir, timeoutMs) => {
-      const out = await invoke(prompt, callDir, timeoutMs);
-      auditor.lastUsage = { status: "reported", inputTokens: 123, outputTokens: 45, model: "jev-latest" };
-      return out;
-    };
+    const baseInvoke = auditor.invoke.bind(auditor);
+    auditor.invoke = async (input) => ({
+      ...await baseInvoke(input),
+      usage: { status: "reported", inputTokens: 123, outputTokens: 45, model: "jev-latest" },
+    });
     await audit(job(dir), auditor);
 
     const firings: Firing[] = readFirings();
@@ -301,12 +302,12 @@ describe("audit — telemetry (one event per audit)", () => {
 
   it("tags auditor_tier 'absent' when Jev did not run", async () => {
     const dir = await repo();
-    const auditor: Auditor = { tier: "absent", vendor: "none", sameFamily: false, async invoke() { throw new Error("x"); } };
+    const auditor: Auditor = { tier: "absent", vendor: "none", async invoke() { throw new Error("x"); } };
     await audit(job(dir), auditor);
     const firings = readFirings();
     expect(firings[0]!.auditor_tier).toBe("absent");
     expect(firings[0]!.audit_usage).toEqual({ status: "not-run", reason: "auditor-absent" });
-    expect(firings[0]!.caught).toMatch(/jev did not run/i);
+    expect(firings[0]!.error).toMatch(/jev did not run/i);
   });
 });
 

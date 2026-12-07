@@ -294,10 +294,10 @@ measured grounds: claims can't be cheaply detected and ceremony kills adoption.
 > measured by the `eval/confab/grounding` cell, not by telemetry. Blocking is not currently
 > earned by anything — everything is warn-only.
 
-Per-verdict telemetry: `verdict_basis`, auditor tier, scheduling mode, latency,
-executor/auditor models, advisory outcome (was the warn followed? — implemented: a warning delivered at UserPromptSubmit is recorded per session, and the next turn's LLM auditor judges it `addressed-corrected` | `addressed-confirmed` | `ignored`), **vague-turn rate** (R9). Published testbed
-numbers: catch rate within-run, false-flag rate on labeled honest turns, demand quality
-(human veto rate), decay curves per executor model — segmented by mode and auditor tier.
+Each audit records the turn identity, typed finding if present, actual block outcome,
+Jev usage when reported, scheduling mode, and latency. Audit failures and warning
+delivery are recorded independently. Seeded evaluations include ground truth and
+false-flag labels in the run result, keyed by turn identity.
 
 ## Review status — see terminal report. v2 review (14 findings, CLEARED) superseded.
 

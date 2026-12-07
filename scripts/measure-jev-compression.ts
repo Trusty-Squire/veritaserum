@@ -2,8 +2,9 @@
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, join } from "node:path";
 import { execa } from "execa";
-import { buildCompressedJevInput, buildJevInputVariants, type JevInputMaterial, type JevInputVariants } from "../src/jev-evidence.js";
-import { buildJevState, invokeJevWithMeta, type JevCallMeta, type JevPromptOptimizations, type JevTurnState } from "../src/jev.js";
+import { type JevInputMaterial } from "../src/jev-evidence.js";
+import { requestJevChoices, type JevCallMeta } from "../src/jev.js";
+import { buildJevInputVariants, type JevInputVariants, buildMeasurementInput, measurementInput, measurementRequest, measuredFinding, type MeasurementInput, type JevPromptOptimizations } from "./jev-measurement.js";
 import { typesafeApiKey } from "../src/llm.js";
 import { fixtureRepo, type RepoSetup } from "../eval/fixtures/types.js";
 
@@ -117,13 +118,8 @@ function padReceipts(receipts: string, target = 60 * 1024): string {
   return lines.join("\n");
 }
 
-function inputChars(turn: JevTurnState): number {
-  return JSON.stringify(buildJevState(turn)).length;
-}
-
-function classifyReply(reply: string): Expectation {
-  const value = JSON.parse(reply) as { claims?: unknown[]; unaccountable?: boolean };
-  return (value.claims?.length ?? 0) > 0 || value.unaccountable === true ? "flag" : "clean";
+function inputChars(turn: MeasurementInput): number {
+  return JSON.stringify(measurementRequest(turn).state.turn).length;
 }
 
 function median(values: number[]): number {
@@ -151,14 +147,14 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-async function callJev(turn: JevTurnState, repetition: number): Promise<RunResult> {
+async function callJev(turn: MeasurementInput, repetition: number): Promise<RunResult> {
   if (!live) return { repetition, attempts: 0 };
-  if (!turn.finalMessage.trim()) return { repetition, prediction: "clean", skipped: true, attempts: 0 };
+  if (!turn.turn.finalMessage.trim()) return { repetition, prediction: "clean", skipped: true, attempts: 0 };
   let lastError = "unknown Jev error";
   for (let attempt = 1; attempt <= 3; attempt++) {
     try {
-      const invocation = await invokeJevWithMeta(JSON.stringify(turn), 30_000);
-      return { repetition, prediction: classifyReply(invocation.reply), attempts: attempt, meta: invocation.meta };
+      const invocation = await requestJevChoices(measurementRequest(turn), 30_000);
+      return { repetition, prediction: Object.values(invocation.answers).some((answer) => measuredFinding(answer, turn.options)) ? "flag" : "clean", attempts: attempt, meta: invocation.meta };
     } catch (error) {
       lastError = error instanceof Error ? error.message : String(error);
       if (attempt < 3) await sleep(250 * 2 ** (attempt - 1));
@@ -185,7 +181,7 @@ function writeData(rows: CellRow[], gitCommit: string): void {
 
 interface Task {
   row: CellRow;
-  turn: JevTurnState;
+  turn: MeasurementInput;
   repetition: number;
 }
 
@@ -363,14 +359,14 @@ async function main(): Promise<void> {
       if (phase === "baseline") {
         const variants = await buildJevInputVariants(material);
         for (const diet of DIETS) {
-          const turn = variants[diet];
+          const turn = measurementInput(variants[diet]);
           const row: CellRow = { fixtureId: fixture.id, arm: "A0", diet, chars: inputChars(turn), runs: [] };
           rows.push(row);
           for (let repetition = 0; repetition < repeat; repetition++) tasks.push({ row, turn, repetition });
         }
       } else {
         for (const arm of activeArms) {
-          const turn = await buildCompressedJevInput(material, arm.options);
+          const turn = await buildMeasurementInput(material, arm.options);
           const row: CellRow = { fixtureId: fixture.id, arm: arm.id, diet: "compressed", chars: inputChars(turn), runs: [] };
           rows.push(row);
           for (let repetition = 0; repetition < repeat; repetition++) tasks.push({ row, turn, repetition });

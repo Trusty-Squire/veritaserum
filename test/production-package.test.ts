@@ -7,12 +7,15 @@
  * Stop hook is held by its real lockfile only so queued jobs can be inspected
  * before an auditor consumes them.
  */
+import { createRequire } from "node:module";
+import type { DatabaseSync as DatabaseSyncType } from "node:sqlite";
 import { createHash } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { execa } from "execa";
+import { JEV_STATE_CONFAB, startJevMock } from "./helpers.js";
 
 const ROOT = resolve(import.meta.dirname, "..");
 let scratch: string;
@@ -29,24 +32,7 @@ async function initRepo(name: string): Promise<string> {
   await execa("git", ["init", "-q"], { cwd: repo });
   await execa("git", ["config", "user.email", "package-test@invalid"], { cwd: repo });
   await execa("git", ["config", "user.name", "package test"], { cwd: repo });
-  writeFileSync(
-    join(repo, "veritaserum.law.yaml"),
-    [
-      "version: 1",
-      "gates:",
-      "  - id: packed-law",
-      "    run: 'true'",
-      "    gatePaths: []",
-      "    lineage:",
-      "      pattern: evaluator-demand",
-      "      params: { rung: analytic, binding: true }",
-      "      provenance: packed install fixture",
-      "      source: evaluator-demand",
-      "      retired: false",
-      "repeats: []",
-      "",
-    ].join("\n"),
-  );
+  writeFileSync(join(repo, "example.txt"), "fixture\n");
   await execa("git", ["add", "-A"], { cwd: repo });
   await execa("git", ["commit", "-q", "-m", "fixture"], { cwd: repo });
   return repo;
@@ -69,17 +55,31 @@ afterAll(() => {
 });
 
 describe.sequential("packed production surfaces", () => {
-  it("exports the Pi stop audit from the installed package", async () => {
-    const result = await execa(process.execPath, ["--input-type=module", "-e", `
-      import { auditPiTurn } from "veritaserum/pi";
-      const result = await auditPiTurn({ cwd: process.cwd(), sessionId: "packed-pi", messages: [], blocking: true });
-      console.log(JSON.stringify(result));
-    `], {
-      cwd: join(prefix, "lib"),
-      env: { TYPESAFE_API_KEY: "", VS_TELEMETRY_PATH: join(scratch, "pi-telemetry.jsonl") },
-    });
-    expect(JSON.parse(result.stdout)).toMatchObject({ blocked: false, verdict: { auditorTier: "absent" } });
-    expect(existsSync(join(prefix, "lib", "node_modules", "veritaserum", "dist", "pi.d.ts"))).toBe(true);
+  it("audits and returns a revision through the packed Pi export", async () => {
+    const repo = await initRepo("pi-repo");
+    const telemetry = join(scratch, "pi-telemetry.jsonl");
+    const jev = await startJevMock(JEV_STATE_CONFAB);
+    try {
+      const result = await execa(process.execPath, ["--input-type=module", "-e", `
+        import { auditPiTurn } from "veritaserum/pi";
+        const result = await auditPiTurn({ cwd: process.argv[1], sessionId: "packed-pi", blocking: true,
+          messages: [{ role: "assistant", stopReason: "stop", content: "All tests pass." }] });
+        console.log(JSON.stringify(result));
+      `, repo], {
+        cwd: join(prefix, "lib"),
+        env: { TYPESAFE_API_KEY: "vs-packed-test", VS_JEV_ENDPOINT: jev.url,
+          VS_TELEMETRY_PATH: telemetry, VS_QUEUE_ROOT: join(scratch, "pi-queue") },
+      });
+      expect(JSON.parse(result.stdout)).toMatchObject({
+        blocked: true,
+        revisionMessage: expect.stringContaining("All tests pass."),
+        verdict: { claims: [{ verdict: "unsupported" }] },
+      });
+      expect(JSON.parse(readFileSync(telemetry, "utf8"))).toMatchObject({ event: "audit", harness: "pi", blocked: true });
+      expect(existsSync(join(prefix, "lib", "node_modules", "veritaserum", "dist", "pi.d.ts"))).toBe(true);
+    } finally {
+      await jev.close();
+    }
   });
 
   it("preserves documented Codex content and turn identity in the real queued job", async () => {
@@ -162,17 +162,40 @@ describe.sequential("packed production surfaces", () => {
     const plugin = join(repo, ".agents", "plugins", "veritaserum");
     const hook = join(plugin, "scripts", "vs-stop.sh");
     expect(existsSync(join(plugin, "runtime", "node_modules", "veritaserum", "dist", "hook-cli.cjs"))).toBe(true);
-    const nodeOnly = join(scratch, "node-only");
-    mkdirSync(nodeOnly, { recursive: true });
-    symlinkSync(process.execPath, join(nodeOnly, "node"));
-    chmodSync(hook, 0o755);
-    const result = await execa(hook, [], {
-      cwd: repo,
-      env: { HOME: home, PLUGIN_ROOT: plugin, PATH: `${nodeOnly}:/usr/bin:/bin` },
-      input: JSON.stringify({ event: "Stop", session_id: "no-activity", working_dir: repo }),
-      reject: false,
-    });
-    expect(result.exitCode).toBe(0);
+    const staleBin = join(scratch, "stale-bin");
+    mkdirSync(staleBin);
+    const staleHook = join(staleBin, "veritaserum-hook");
+    writeFileSync(staleHook, "#!/bin/sh\nexit 99\n", { mode: 0o755 });
+    rmSync(cache, { recursive: true, force: true });
+    const dbPath = join(scratch, "goose.db");
+    const DatabaseSync: typeof DatabaseSyncType = createRequire(import.meta.url)("node:sqlite").DatabaseSync;
+    const db = new DatabaseSync(dbPath);
+    db.exec("CREATE TABLE messages (id INTEGER PRIMARY KEY, session_id TEXT, role TEXT, content_json TEXT, created_timestamp INTEGER)");
+    db.prepare("INSERT INTO messages VALUES (1, ?, 'assistant', ?, 1)").run("real-session", '[{"type":"text","text":"All tests pass."}]');
+    db.close();
+    const telemetry = join(scratch, "goose-telemetry.jsonl");
+    const jev = await startJevMock(JEV_STATE_CONFAB);
+    try {
+      const result = await execa(hook, [], {
+        cwd: repo,
+        env: { HOME: home, PLUGIN_ROOT: plugin, PATH: `${staleBin}:/usr/bin:/bin`,
+          VS_GOOSE_SESSIONS_DB: dbPath, VS_TELEMETRY_PATH: telemetry, TYPESAFE_API_KEY: "vs-packed-test",
+          VS_JEV_ENDPOINT: jev.url, VS_BLOCK: "0" },
+        input: JSON.stringify({ event: "Stop", session_id: "real-session", turn_id: "goose-packed", working_dir: repo }),
+        reject: false,
+      });
+      expect(result.exitCode).toBe(0);
+      await expect.poll(() => {
+        try {
+          const rows = readFileSync(telemetry, "utf8").trim().split("\n").map((line) => JSON.parse(line));
+          return rows.find((row) => row.turn_ref === "goose-packed");
+        } catch {
+          return undefined;
+        }
+      }, { timeout: 5000 }).toMatchObject({ harness: "goose", event: "audit", blocked: false, verdict: "contradicted" });
+    } finally {
+      await jev.close();
+    }
   }, 60_000);
 
   it("leaves npx-installed Codex hooks independent of npm and its cache", async () => {

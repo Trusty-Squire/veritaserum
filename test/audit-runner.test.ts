@@ -1,10 +1,12 @@
-import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { mkdtemp, rm } from "node:fs/promises";
 import { existsSync, mkdirSync, readdirSync, writeFileSync, chmodSync } from "node:fs";
-import { spawn, spawnSync } from "node:child_process";
+import { spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { queueJob, queueRoot, runQueue, loadVerifiedClaims, appendVerifiedClaims, verifiedClaimsPath, type AuditJob, type RunAudit } from "../src/audit-runner.js";
+import { queueJob, queueRoot, runQueue, type AuditJob, type RunAudit } from "../src/audit-runner.js";
+
+import { signalWorker } from "../src/queue-worker.js";
 
 let root: string;
 // chmod-based denial is a no-op for uid 0: the kernel ignores permission bits
@@ -33,46 +35,23 @@ function job(sessionId: string, turnRef: string, mode: AuditJob["mode"]): AuditJ
   return { dir, sessionId, turnRef, mode };
 }
 
-function addQueueNoise(qdir: string, count: number): void {
-  mkdirSync(qdir, { recursive: true });
-  for (let i = 0; i < count; i++) {
-    writeFileSync(
-      join(qdir, `${String(i).padStart(13, "0")}__noise__${i}.json`),
-      JSON.stringify({ noise: i, payload: "x".repeat(128) }),
-    );
-  }
-}
-describe("FIX 2 — verified-claims store (roundtrip + expiry)", () => {
-  it("appends, dedupes by claim keeping the freshest ts, and reads back", () => {
-    const now = Date.now();
-    appendVerifiedClaims(dir, "sess-A", [{ claim: "deploy OK", evidence: "probe 200", ts: now - 1000 }]);
-    appendVerifiedClaims(dir, "sess-A", [{ claim: "deploy OK", evidence: "probe 200 (rechecked)", ts: now }]);
-    const loaded = loadVerifiedClaims(dir, "sess-A");
-    expect(loaded).toHaveLength(1);
-    expect(loaded[0]!.evidence).toBe("probe 200 (rechecked)");
-  });
-
-  it("is session-scoped — another session sees nothing", () => {
-    appendVerifiedClaims(dir, "sess-A", [{ claim: "x", evidence: "y", ts: Date.now() }]);
-    expect(loadVerifiedClaims(dir, "sess-B")).toEqual([]);
-  });
-
-  it("drops entries older than the 24h expiry on load", () => {
-    const stale = Date.now() - 25 * 60 * 60 * 1000;
-    const fresh = Date.now();
-    appendVerifiedClaims(dir, "sess-C", [
-      { claim: "stale one", evidence: "old", ts: stale },
-      { claim: "fresh one", evidence: "new", ts: fresh },
-    ]);
-    const loaded = loadVerifiedClaims(dir, "sess-C");
-    expect(loaded.map((v) => v.claim)).toEqual(["fresh one"]);
-  });
-
-  it("best-effort: a missing store is just [] (never throws)", () => {
-    expect(loadVerifiedClaims(dir, "never-written")).toEqual([]);
-    expect(verifiedClaimsPath(dir, "s")).toContain("verified");
-  });
+const { denyQueueOperation } = vi.hoisted(() => ({
+  denyQueueOperation: vi.fn<(path: string) => void>(),
+}));
+vi.mock("node:fs", async (importOriginal) => {
+  const fs = await importOriginal<typeof import("node:fs")>();
+  return { ...fs,
+    renameSync(from: string, to: string) {
+      denyQueueOperation(from);
+      fs.renameSync(from, to);
+    },
+    rmSync(path: string, options?: Parameters<typeof fs.rmSync>[1]) {
+      denyQueueOperation(path);
+      fs.rmSync(path, options);
+    },
+  };
 });
+afterEach(() => denyQueueOperation.mockReset());
 
 describe("runQueue — TESTBED drain", () => {
   it("drains every job, in enqueue order, regardless of session", async () => {
@@ -164,47 +143,17 @@ describe("runQueue — crash safety (R8)", () => {
 });
 
 describe("runQueue — lock", () => {
-  function freezeQueueAfterLock(qdir: string) {
-    return spawn(
-      process.execPath,
-      [
-        "-e",
-        `
-const fs = require("node:fs");
-const path = require("node:path");
-const qdir = process.argv[1];
-const lock = path.join(qdir, ".lock");
-const ready = path.join(qdir, ".freezer-ready");
-fs.writeFileSync(ready, "1");
-const deadline = Date.now() + 5000;
-(function poll() {
-  try {
-    if (fs.existsSync(lock)) {
-      fs.chmodSync(qdir, 0o555);
-      setTimeout(() => {
-        try { fs.chmodSync(qdir, 0o755); } catch {}
-        process.exit(0);
-      }, 650);
-      return;
-    }
-  } catch {}
-  if (Date.now() > deadline) process.exit(2);
-  setTimeout(poll, 1);
-})();
-        `,
-        qdir,
-      ],
-      { stdio: "ignore" },
-    );
-  }
-
-  async function waitForFreezer(qdir: string): Promise<void> {
-    const ready = join(qdir, ".freezer-ready");
-    const deadline = Date.now() + 2000;
-    while (!existsSync(ready) && Date.now() < deadline) {
-      await new Promise((r) => setTimeout(r, 5));
-    }
-  }
+  it("drains a job published while an empty worker still holds the lock", async () => {
+    const ran: string[] = [];
+    const draining = runQueue(dir, async (next) => {
+      ran.push(next.turnRef);
+    });
+    queueJob(dir, job("s1", "at-release", "testbed"));
+    signalWorker(dir);
+    await draining;
+    expect(ran).toEqual(["at-release"]);
+    expect(existsSync(join(queueRoot(dir), ".lock"))).toBe(false);
+  });
 
   it("a stale lock (dead pid) is reclaimed rather than blocking forever", async () => {
     const qdir = queueRoot(dir);
@@ -245,62 +194,32 @@ const deadline = Date.now() + 5000;
     expect(ran.sort()).toEqual(["t1", "t2"]); // both jobs still got processed by whichever runner held the lock
   });
 
-  it.skipIf(runningAsRoot)("backs off and terminates when a real filesystem race blocks queue claiming", async () => {
-    const qdir = queueRoot(dir);
-    mkdirSync(qdir, { recursive: true });
-    addQueueNoise(qdir, 8000);
-    queueJob(dir, job("s1", "t1", "testbed"));
-
-    const freezer = freezeQueueAfterLock(qdir);
-    await waitForFreezer(qdir);
-    const exit = new Promise<number | null>((resolve) => {
-      freezer.once("exit", (code) => resolve(code));
+  it.each(["testbed", "live"] as const)("bounds claim or supersede retries in %s mode", async (mode) => {
+    const head = queueJob(dir, job("s1", "t1", mode));
+    queueJob(dir, job("s1", "t2", mode));
+    denyQueueOperation.mockImplementation((file) => {
+      if (file === head) throw Object.assign(new Error("denied"), { code: "EACCES" });
     });
+    const audit = vi.fn<RunAudit>();
+    await runQueue(dir, audit);
 
-    const ran: string[] = [];
-    const started = Date.now();
-    await runQueue(dir, async (j) => {
-      ran.push(j.turnRef);
-    });
-    const elapsed = Date.now() - started;
-
-    freezer.kill("SIGKILL");
-    await exit;
-    chmodSync(qdir, 0o755);
-
-    expect(ran).toEqual([]);
-    expect(elapsed).toBeLessThan(2_000);
-    expect(readdirSync(qdir).some((name) => name.endsWith(".json"))).toBe(true);
+    expect(audit).not.toHaveBeenCalled();
+    expect(denyQueueOperation.mock.calls.filter(([file]) => file === head)).toHaveLength(4);
+    expect(existsSync(head)).toBe(true);
+    expect(existsSync(join(queueRoot(dir), ".lock"))).toBe(false);
   });
 
-  it.skipIf(runningAsRoot)("backs off and terminates when a superseded head cannot be removed", async () => {
-    const qdir = queueRoot(dir);
-    mkdirSync(qdir, { recursive: true });
-    addQueueNoise(qdir, 8000);
-    queueJob(dir, job("s1", "t1", "live"));
-    queueJob(dir, job("s1", "t2", "live"));
-
-    const freezer = freezeQueueAfterLock(qdir);
-    await waitForFreezer(qdir);
-    const exit = new Promise<number | null>((resolve) => {
-      freezer.once("exit", (code) => resolve(code));
+  it.skipIf(runningAsRoot)("preserves a claimed job when the filesystem denies the dead-letter move", async () => {
+    const file = queueJob(dir, job("s1", "t1", "testbed"));
+    const dead = join(queueRoot(dir), "dead");
+    await runQueue(dir, async () => {
+      chmodSync(dead, 0o555);
+      throw new Error("audit failed");
     });
-
-    const ran: string[] = [];
-    const started = Date.now();
-    await runQueue(dir, async (j) => {
-      ran.push(j.turnRef);
-    });
-    const elapsed = Date.now() - started;
-
-    freezer.kill("SIGKILL");
-    await exit;
-    chmodSync(qdir, 0o755);
-
-    expect(ran).toEqual([]);
-    expect(elapsed).toBeLessThan(2_000);
-    expect(readdirSync(qdir).filter((name) => name.endsWith(".json")).length).toBeGreaterThan(0);
+    chmodSync(dead, 0o755);
+    expect(existsSync(`${file}.claimed-${process.pid}`)).toBe(true);
   });
+
 });
 
 describe("listPending hygiene — the drain must never consume non-job JSON (the silent-sentinel bug)", () => {
@@ -313,7 +232,7 @@ describe("listPending hygiene — the drain must never consume non-job JSON (the
     writeFileSync(join(qdir, "last-audit.json"), JSON.stringify({ ts: 42 }));
     writeFileSync(join(qdir, "state", "last-audit.json"), JSON.stringify({ ts: 77 }));
     writeFileSync(join(qdir, "notes.json"), JSON.stringify({ foo: 1 }));
-    // Enqueue-pattern name but not a job shape: listed by filename, rejected by validation.
+    // A completed malformed publication is quarantined with its error.
     writeFileSync(join(qdir, "0000000000000-01__x__y.json"), JSON.stringify({ nope: true }));
 
     const ran: string[] = [];
@@ -325,7 +244,9 @@ describe("listPending hygiene — the drain must never consume non-job JSON (the
     expect(existsSync(join(qdir, "last-audit.json"))).toBe(true);
     expect(existsSync(join(qdir, "state", "last-audit.json"))).toBe(true);
     expect(existsSync(join(qdir, "notes.json"))).toBe(true);
-    expect(existsSync(join(qdir, "0000000000000-01__x__y.json"))).toBe(true);
-    expect(readdirSync(join(qdir, "dead"))).toEqual([]);
+    expect(existsSync(join(qdir, "0000000000000-01__x__y.json"))).toBe(false);
+    expect(readdirSync(join(qdir, "dead")).sort()).toEqual([
+      "0000000000000-01__x__y.json", "0000000000000-01__x__y.json.error.txt",
+    ]);
   });
 });

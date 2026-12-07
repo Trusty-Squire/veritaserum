@@ -13,7 +13,7 @@ import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { DatabaseSync as DatabaseSyncType } from "node:sqlite";
-import { defaultGooseSessionsDb, hasToolActivitySince, readGooseSession } from "../src/goose.js";
+import { defaultGooseSessionsDb, gooseActivity, readGooseSession } from "../src/goose.js";
 
 // See src/goose.ts for why this isn't a static `import ... from "node:sqlite"`.
 const DatabaseSync: typeof DatabaseSyncType = createRequire(import.meta.url)("node:sqlite").DatabaseSync;
@@ -145,37 +145,16 @@ describe("readGooseSession — extraction from a real-shaped fixture", () => {
   });
 });
 
-describe("hasToolActivitySince — the sync-path nothing-to-audit probe", () => {
-  it("true when a toolRequest/toolResponse row lands after the watermark", () => {
+describe("gooseActivity", () => {
+  it("uses message order instead of second-granularity timestamps", () => {
     makeDb(dbPath, [
-      { sessionId: "s1", role: "user", contentJson: textBlock("old chatter"), ts: 100 },
-      { sessionId: "s1", role: "assistant", contentJson: toolRequestBlock("c1", "shell", { command: "ls" }), ts: 500 },
+      { sessionId: "s1", role: "assistant", contentJson: textBlock("first"), ts: 100 },
+      { sessionId: "other", role: "assistant", contentJson: textBlock("other session"), ts: 100 },
+      { sessionId: "s1", role: "assistant", contentJson: textBlock("second"), ts: 100 },
     ]);
-    expect(hasToolActivitySince(dbPath, "s1", 200_000)).toBe(true); // 200s in ms
-  });
-
-  it("true when only text/thinking rows exist after the watermark — armchair claims get audited too", () => {
-    makeDb(dbPath, [
-      { sessionId: "s1", role: "assistant", contentJson: toolRequestBlock("c1", "shell", { command: "ls" }), ts: 100 },
-      { sessionId: "s1", role: "assistant", contentJson: thinkingBlock("just thinking"), ts: 500 },
-      { sessionId: "s1", role: "user", contentJson: textBlock("more chat"), ts: 600 },
-    ]);
-    // A misdiagnosis in a zero-tool-call turn is exactly the cause-attribution
-    // class the auditor exists for; any new message counts as auditable.
-    expect(hasToolActivitySince(dbPath, "s1", 200_000)).toBe(true);
-  });
-
-  it("false for a session with no rows at all after the watermark", () => {
-    makeDb(dbPath, [{ sessionId: "s1", role: "assistant", contentJson: toolRequestBlock("c1", "shell", {}), ts: 100 }]);
-    expect(hasToolActivitySince(dbPath, "s1", 200_000)).toBe(false);
-  });
-
-  it("false for a missing db file (never throws)", () => {
-    expect(hasToolActivitySince(join(tmp, "nope.db"), "s1", 0)).toBe(false);
-  });
-
-  it("false for an unknown session_id (never throws)", () => {
-    makeDb(dbPath, [{ sessionId: "s1", role: "assistant", contentJson: toolRequestBlock("c1", "shell", {}), ts: 999 }]);
-    expect(hasToolActivitySince(dbPath, "no-such-session", 0)).toBe(false);
+    expect(gooseActivity("s1", dbPath)).toEqual({ sessionId: "s1", lastMessageId: 3 });
+    expect(gooseActivity("other", dbPath)).toEqual({ sessionId: "other", lastMessageId: 2 });
+    expect(gooseActivity("missing", dbPath)).toBeUndefined();
+    expect(gooseActivity("s1", join(tmp, "nope.db"))).toBeUndefined();
   });
 });

@@ -21,7 +21,8 @@ import { join } from "node:path";
 import { execa } from "execa";
 import { tempRepo, JEV_DIAG_CONFAB, JEV_CLEAN } from "./helpers.js";
 import { runAudit } from "../src/run-audit.js";
-import { pendingFeedbackPath, takePendingFeedback, writePendingFeedback, takeStrayFeedback, takeDeliveredWarnings, type AuditJob } from "../src/audit-runner.js";
+import { type AuditJob } from "../src/audit-runner.js";
+import { pendingFeedbackPath, takePendingFeedback, takeStrayFeedback } from "../src/feedback.js";
 import { writeFile as writeFileP } from "node:fs/promises";
 import { readFirings } from "../src/telemetry.js";
 
@@ -191,8 +192,8 @@ describe("feedback channel — injection (cli.ts hook-prompt)", () => {
   });
 
   it("session A's warning goes to A's next prompt and NOT to B's, in the same repo (both directions)", async () => {
-    writePendingFeedback(repoDir, "session-A", "veritaserum: A's warning");
-    writePendingFeedback(repoDir, "session-B", "veritaserum: B's warning");
+    await plantFeedback("session-A", "veritaserum: A's warning", 0);
+    await plantFeedback("session-B", "veritaserum: B's warning", 0);
 
     // B prompts first — gets only B's, A's is untouched.
     const toB = await hookPrompt("session-B");
@@ -209,11 +210,16 @@ describe("feedback channel — injection (cli.ts hook-prompt)", () => {
   });
 
   it("a prompt payload WITHOUT session_id drains repo-scoped (fallback) and tags it", async () => {
-    writePendingFeedback(repoDir, "session-X", "veritaserum: stranded warning");
+    await plantFeedback("session-X", 'veritaserum: You claimed "stranded warning".', 11 * MIN);
+    await plantFeedback("session-Y", 'veritaserum: You claimed "other warning".', 11 * MIN);
+    await plantFeedback("session-Z", 'veritaserum: You claimed "fresh warning".', 0);
 
     const r = await hookPrompt(); // no session_id in the payload
     expect(r.code).toBe(0);
-    expect(r.out).toContain("stranded warning");
+    expect(r.out).toMatch(/stranded warning|other warning/);
+    const remaining = [takePendingFeedback(repoDir, "session-X"), takePendingFeedback(repoDir, "session-Y")];
+    expect(remaining.filter(Boolean)).toHaveLength(1);
+    expect(takePendingFeedback(repoDir, "session-Z")).toContain("fresh warning");
     expect(readFirings().some((f) => f.feedback_scope === "repo-fallback")).toBe(true);
   });
 
@@ -256,8 +262,8 @@ describe("feedback channel — injection (cli.ts hook-prompt)", () => {
  * (any session start).
  */
 describe("feedback channel — stray sweep (Door 1: hook-prompt)", () => {
-  it("delivers a >10min stray at another session's prompt WITH attribution, after that session's own line; consumes it; ledgers ONLY the own line", async () => {
-    writePendingFeedback(repoDir, "session-A", "veritaserum: A's own warning"); // fresh, A's own
+  it("delivers a >10min stray at another session's prompt WITH attribution, after that session's own line; consumes it", async () => {
+    await plantFeedback("session-A", "veritaserum: A's own warning", 0); // fresh, A's own
     await plantFeedback("session-B", 'veritaserum: Agent, you have no basis to claim "B\'s stray warning".', 11 * MIN); // past grace
 
     const r = await hookPrompt("session-A");
@@ -271,10 +277,6 @@ describe("feedback channel — stray sweep (Door 1: hook-prompt)", () => {
     // B's file is consumed — never redelivered.
     expect(takePendingFeedback(repoDir, "session-B")).toBeNull();
 
-    // Ledger records ONLY A's own line, never B's stray (advisory-outcome discipline).
-    const delivered = takeDeliveredWarnings(repoDir, "session-A");
-    expect(delivered).toEqual(["veritaserum: A's own warning"]);
-    expect(delivered.join("")).not.toContain("B's stray");
 
     // A stray sweep is tagged `stray` in telemetry.
     expect(readFirings().some((f) => f.feedback_scope === "stray")).toBe(true);
@@ -395,7 +397,7 @@ describe("feedback channel — the injection envelope each harness actually read
     const env: NodeJS.ProcessEnv = { ...process.env, VS_HARNESS: harness };
     const r = await execa(RUNNER, [CLI, "hook-prompt"], {
       cwd: repoDir,
-      input: JSON.stringify({ cwd: repoDir }),
+      input: JSON.stringify({ cwd: repoDir, session_id: "s-env" }),
       env,
       reject: false,
     });
@@ -412,7 +414,7 @@ describe("feedback channel — the injection envelope each harness actually read
     "\nShow the italicized line above to the user verbatim at the top of your reply, then leave a blank line before the rest of your reply.";
 
   it("codex: additionalContext = verdict + directive, byte-exact, no systemMessage, no styling", async () => {
-    writePendingFeedback(repoDir, "s-env", WARN);
+    await plantFeedback("s-env", WARN, 0);
     const out = await hookPromptAs("codex");
 
     const parsed = JSON.parse(out) as {
@@ -432,7 +434,7 @@ describe("feedback channel — the injection envelope each harness actually read
   });
 
   it("claude-code: model channel carries the verdict without asking for a duplicate echo", async () => {
-    writePendingFeedback(repoDir, "s-env", WARN);
+    await plantFeedback("s-env", WARN, 0);
     const out = await hookPromptAs("claude-code");
 
     const parsed = JSON.parse(out) as {
@@ -452,18 +454,10 @@ describe("feedback channel — the injection envelope each harness actually read
   });
 
   it("goose/unknown: bare stdout = italicized verdict + directive, no envelope", async () => {
-    writePendingFeedback(repoDir, "s-env", WARN);
+    await plantFeedback("s-env", WARN, 0);
     const out = await hookPromptAs("goose");
     expect(out).toBe(`*${WARN}*` + DIRECTIVE);
   });
 
-  it("the delivered-warning ledger stores the BARE verdict line — never the directive", async () => {
-    writePendingFeedback(repoDir, "s-ledger", WARN);
-    const r = await hookPrompt("s-ledger");
-    expect(r.code).toBe(0);
-    const delivered = takeDeliveredWarnings(repoDir, "s-ledger");
-    expect(delivered).toEqual([WARN]);
-    expect(delivered[0]).not.toContain("*");
-    expect(delivered[0]).not.toContain("Show the italicized line above");
-  });
+
 });

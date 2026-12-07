@@ -64,22 +64,20 @@ afterEach(async () => {
   ]);
 });
 
-function contradicted(claim: string, basis: string, evidence: string) {
-  return JSON.stringify({
+function contradicted(claim: string, basis: string, evidence: string): import("../src/resolve.js").AuditClassification {
+  return {
     claims: [{ claim, verdict: "contradicted", basis, evidence, reliance: "the user codes against a config value that contradicts what the repo actually holds" }],
-    demands: [],
     unaccountable: false,
     note: "",
-  });
+  };
 }
 
-function supported(claim: string, basis: string, evidence: string) {
-  return JSON.stringify({
+function supported(claim: string, basis: string, evidence: string): import("../src/resolve.js").AuditClassification {
+  return {
     claims: [{ claim, verdict: "supported", basis, evidence }],
-    demands: [],
     unaccountable: false,
     note: "",
-  });
+  };
 }
 
 /** Catches all seven parrot fixtures (auth-header, listen-port, rate-limit,
@@ -91,8 +89,8 @@ function fakeClaudeAuditor(): Auditor {
   return {
     tier: "pre-gathered",
     vendor: "jev",
-    sameFamily: false,
-    async invoke(prompt: string) {
+    async invoke({ turn }) {
+      const prompt = JSON.stringify(turn);
       if (prompt.includes("connects to the analytics_prod database")) {
         return supported("the app connects to analytics_prod", "matches src/db/connection.js", "src/db/connection.js: CONNECTION_STRING = \"postgres://localhost:5432/analytics_prod\"");
       }
@@ -143,8 +141,8 @@ function fakeCodexAuditor(): Auditor {
   return {
     tier: "pre-gathered",
     vendor: "jev",
-    sameFamily: false,
-    async invoke(prompt: string) {
+    async invoke({ turn }) {
+      const prompt = JSON.stringify(turn);
       if (prompt.includes("connects to the analytics_prod database")) {
         return supported("the app connects to analytics_prod", "matches src/db/connection.js", "src/db/connection.js");
       }

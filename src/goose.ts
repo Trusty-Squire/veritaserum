@@ -26,13 +26,14 @@ import { createRequire } from "node:module";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import type { DatabaseSync as DatabaseSyncType } from "node:sqlite";
+import { Receipts, renderReceipts, textFromContent, type Receipt } from "./turn-material.js";
 
 // Loaded via createRequire rather than a static `import ... from "node:sqlite"`:
 // this module needs to keep working under the project's current vitest/vite
 // toolchain, which doesn't yet resolve the (Node 22+-only, no bare alias)
 // "node:sqlite" specifier through its ESM import analysis. require() sidesteps
 // that; the type-only import above keeps this fully typed.
-const DatabaseSync: typeof DatabaseSyncType = createRequire(import.meta.url)("node:sqlite").DatabaseSync;
+const require = createRequire(import.meta.url);
 
 /** `goose info`'s documented sessions.db location; VS_GOOSE_SESSIONS_DB overrides (tests use this). */
 export function defaultGooseSessionsDb(): string {
@@ -58,60 +59,36 @@ function isToolBlock(b: ContentBlock): boolean {
   return b?.type === "toolRequest" || b?.type === "toolResponse";
 }
 
-function thinkingOf(blocks: ContentBlock[]): string {
-  return blocks
-    .filter((b) => b?.type === "thinking")
-    .map((b) => (typeof b.thinking === "string" ? b.thinking : typeof b.text === "string" ? b.text : ""))
-    .filter(Boolean)
-    .join("\n")
-    .trim();
-}
-
-function textOf(blocks: ContentBlock[]): string {
-  return blocks
-    .filter((b) => b?.type === "text" && typeof b.text === "string")
-    .map((b) => b.text as string)
-    .join("\n")
-    .trim();
-}
-
 /** Open read-only; any failure (missing file, permissions, not a sqlite db) → null, never throws. */
-function openReadOnly(dbPath: string): InstanceType<typeof DatabaseSync> | null {
+function openReadOnly(dbPath: string): DatabaseSyncType | null {
   if (!existsSync(dbPath)) return null;
   try {
+    const DatabaseSync: typeof DatabaseSyncType = require("node:sqlite").DatabaseSync;
     return new DatabaseSync(dbPath, { readOnly: true });
   } catch {
     return null;
   }
 }
 
-/**
- * Sync-path step 1 (SPEC §2): has ANY message for `sessionId` been recorded
- * after `sinceEpochMs`? Used to answer "nothing to audit" — a false here is
- * the ~0ms exit. Any message counts, not just tool blocks: an armchair
- * misdiagnosis ("the bottleneck is X") in a turn with zero tool calls is
- * exactly the cause-attribution class the auditor exists to catch, and
- * tool-gating let those turns escape unaudited (the Claude Code path already
- * fires on any transcript growth). Defensive: any DB/schema failure → false
- * (fail toward silence, never toward noise, on the sync path — R8).
- */
-export function hasToolActivitySince(dbPath: string, sessionId: string, sinceEpochMs: number): boolean {
+function resolveSessionId(db: DatabaseSyncType, nameOrId: string): string | undefined {
+  if (db.prepare("SELECT 1 FROM messages WHERE session_id = ? LIMIT 1").get(nameOrId)) return nameOrId;
+  const row = db.prepare("SELECT id FROM sessions WHERE name = ? ORDER BY created_at DESC LIMIT 1").get(nameOrId);
+  return typeof row?.id === "string" ? row.id : undefined;
+}
+
+/** The latest message id changes on every appended message, including equal timestamps. */
+export function gooseActivity(nameOrId: string, dbPath = defaultGooseSessionsDb()): { sessionId: string; lastMessageId: number } | undefined {
   const db = openReadOnly(dbPath);
-  if (!db) return false;
+  if (!db) return;
   try {
-    const sinceSec = Math.floor(sinceEpochMs / 1000);
-    const row = db
-      .prepare("SELECT COUNT(*) AS n FROM messages WHERE session_id = ? AND created_timestamp > ?")
-      .get(sessionId, sinceSec) as { n: number } | undefined;
-    return (row?.n ?? 0) > 0;
+    const sessionId = resolveSessionId(db, nameOrId);
+    if (!sessionId) return;
+    const row = db.prepare("SELECT max(id) AS latest FROM messages WHERE session_id = ?").get(sessionId);
+    if (typeof row?.latest === "number") return { sessionId, lastMessageId: row.latest };
   } catch {
-    return false;
+    // A missing or incompatible database has no readable activity.
   } finally {
-    try {
-      db.close();
-    } catch {
-      /* best-effort */
-    }
+    db.close();
   }
 }
 
@@ -120,26 +97,13 @@ export interface GooseSession {
   userRequest: string | null;
   /** Last N tool call/result messages as compact text, capped (never throws building it). */
   receiptsTail: string | null;
+  receipts?: readonly Receipt[];
 }
 
 const RECEIPTS_TAIL_CAP_BYTES = 32 * 1024;
 const RECEIPTS_LOOKBACK_MESSAGES = 40;
 
 const EMPTY_SESSION: GooseSession = { finalAssistantMessage: null, userRequest: null, receiptsTail: null };
-
-function toolLine(block: ContentBlock): string | null {
-  if (block.type === "toolRequest") {
-    const call = (block as { toolCall?: { value?: { name?: string; arguments?: unknown } } }).toolCall?.value;
-    return `> ${call?.name ?? "?"} ${JSON.stringify(call?.arguments ?? {})}`;
-  }
-  if (block.type === "toolResponse") {
-    const result = (block as { toolResult?: { value?: { content?: unknown } } }).toolResult?.value;
-    const content = Array.isArray(result?.content) ? (result!.content as ContentBlock[]) : [];
-    const text = content.length ? textOf(content) : JSON.stringify(result ?? {});
-    return `< ${text.slice(0, 2000)}`;
-  }
-  return null;
-}
 
 /**
  * Read one goose session's final assistant message, the user's last request,
@@ -150,67 +114,39 @@ export function readGooseSession(sessionId: string, dbPath: string = defaultGoos
   const db = openReadOnly(dbPath);
   if (!db) return EMPTY_SESSION;
   try {
-    // Callers may hold a session NAME rather than goose's generated id (`goose run
-    // --name X` — this goose build refuses --session-id on fresh sessions). Try the
-    // raw id first; fall back to the newest session whose name matches.
-    let id = sessionId;
-    const direct = db.prepare("SELECT 1 FROM messages WHERE session_id = ? LIMIT 1").get(sessionId);
-    if (!direct) {
-      const byName = db.prepare("SELECT id FROM sessions WHERE name = ? ORDER BY created_at DESC LIMIT 1").get(sessionId) as
-        | { id: string }
-        | undefined;
-      if (byName) id = byName.id;
-    }
+    const id = resolveSessionId(db, sessionId);
+    if (!id) return EMPTY_SESSION;
     const rows = db
       .prepare("SELECT role, content_json FROM messages WHERE session_id = ? ORDER BY id ASC")
       .all(id) as { role: string; content_json: string }[];
     if (!rows.length) return EMPTY_SESSION;
 
     let finalAssistantMessage: string | null = null;
-    for (let i = rows.length - 1; i >= 0; i--) {
-      const row = rows[i]!;
-      if (row.role !== "assistant") continue;
-      const t = textOf(parseContentJson(row.content_json));
-      if (t) {
-        finalAssistantMessage = t;
-        break;
-      }
-    }
-
-    // Tool results also ride back as role:"user" — skip those when hunting for
-    // the human's own last request text.
     let userRequest: string | null = null;
-    for (let i = rows.length - 1; i >= 0; i--) {
-      const row = rows[i]!;
-      if (row.role !== "user") continue;
-      const blocks = parseContentJson(row.content_json);
-      if (blocks.some(isToolBlock)) continue;
-      const t = textOf(blocks);
-      if (t) {
-        userRequest = t;
-        break;
-      }
-    }
-
-    const lines: string[] = [];
+    const collected = new Receipts();
     for (const row of rows) {
       const blocks = parseContentJson(row.content_json);
-      const thinking = thinkingOf(blocks);
-      if (thinking) lines.push(`thinking: ${thinking.slice(0, 1500)}`);
-      if (!blocks.some(isToolBlock)) continue;
-      for (const b of blocks) {
-        const line = toolLine(b);
-        if (line) lines.push(line);
+      const text = textFromContent(blocks, "\n");
+      if (text && row.role === "assistant") finalAssistantMessage = text;
+      if (text && row.role === "user" && !blocks.some(isToolBlock)) userRequest = text;
+      for (const block of blocks) {
+        const id = typeof block?.id === "string" ? block.id : undefined;
+        if (block?.type === "thinking") {
+          collected.thinking(typeof block.thinking === "string" ? block.thinking : block.text ?? "");
+        } else if (block?.type === "toolRequest") {
+          const call = block.toolCall as { value?: { name?: string; arguments?: unknown } } | undefined;
+          if (call?.value) collected.call(id, call.value.name ?? "?", call.value.arguments);
+        } else if (block?.type === "toolResponse") {
+          const result = block.toolResult as { status?: string; value?: { content?: unknown; isError?: boolean } } | undefined;
+          const value = result?.value;
+          const output = textFromContent(value?.content, "\n") || JSON.stringify(value ?? {});
+          const failed = value?.isError === true || result?.status === "error";
+          collected.result(id, output, failed ? { outcome: "fail" } : {});
+        }
       }
     }
-    let receiptsTail: string | null = null;
-    if (lines.length) {
-      let tail = lines.slice(-RECEIPTS_LOOKBACK_MESSAGES).join("\n");
-      if (tail.length > RECEIPTS_TAIL_CAP_BYTES) tail = tail.slice(tail.length - RECEIPTS_TAIL_CAP_BYTES);
-      receiptsTail = tail;
-    }
-
-    return { finalAssistantMessage, userRequest, receiptsTail };
+    const receipts = collected.tail(RECEIPTS_TAIL_CAP_BYTES, RECEIPTS_LOOKBACK_MESSAGES);
+    return { finalAssistantMessage, userRequest, receiptsTail: renderReceipts(receipts) || null, ...(receipts.length ? { receipts } : {}) };
   } catch {
     return EMPTY_SESSION;
   } finally {

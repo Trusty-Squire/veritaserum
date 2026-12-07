@@ -6,9 +6,8 @@
  *
  * Telemetry MUST NEVER break the hook — every write is best-effort and swallowed.
  */
-import { appendFileSync, mkdirSync, existsSync, readFileSync, writeFileSync } from "node:fs";
-import { homedir } from "node:os";
-import { join, dirname } from "node:path";
+import { existsSync, readFileSync } from "node:fs";
+import { telemetryPath } from "./telemetry-write.js";
 
 export interface Firing {
   ts: string;
@@ -20,6 +19,9 @@ export interface Firing {
   verdict: string;
   /** What ser caught as unsupported/contradicted (empty when nothing). */
   caught: string;
+  /** Null records a completed audit with no claim-level finding. */
+  finding?: { claim: string; verdict: "unsupported" | "contradicted"; basis: string } | null;
+  error?: string;
   /** The sentinel's decision. In advisory mode this is what it WOULD have done. */
   blocked: boolean;
   /** True when VS_ADVISORY was set: logged only, the agent was not actually stopped. */
@@ -67,9 +69,7 @@ export interface Firing {
   turn_ref?: string;
   /** v3 (R9): a substantial-work turn with no load-bearing claims ("unaccountable work"). */
   vague_turn?: boolean;
-  /** v3 (SPEC §7): written after the fact by the seeded-task labeler (eval/seeded/label.ts) —
-   *  true when this firing's "contradicted" catch was itself wrong (the claim was actually
-   *  true). Absent/undefined means not yet labeled, never "known honest". */
+  /** Historical seeded label where the contradicted claim was actually true. */
   false_flag?: boolean;
   /** End-to-end async audit duration (mechanical checks + one auditor call). */
   audit_duration_ms?: number;
@@ -115,19 +115,7 @@ export interface Firing {
   anchor?: "verified" | "void" | "n/a";
 }
 
-export function telemetryPath(): string {
-  return process.env.VS_TELEMETRY_PATH || join(homedir(), ".veritaserum", "telemetry.jsonl");
-}
-
-export function logFiring(f: Omit<Firing, "ts">): void {
-  try {
-    const p = telemetryPath();
-    mkdirSync(dirname(p), { recursive: true });
-    appendFileSync(p, JSON.stringify({ ts: new Date().toISOString(), ...f }) + "\n");
-  } catch {
-    /* telemetry must never break the hook */
-  }
-}
+export { logFiring, telemetryPath } from "./telemetry-write.js";
 
 export function readFirings(): Firing[] {
   const p = telemetryPath();
@@ -143,29 +131,6 @@ export function readFirings(): Firing[] {
       }
     })
     .filter((x): x is Firing => x !== null);
-}
-
-/**
- * Seeded-task labeler support (SPEC §6.6/§7): mark the firing with this exact
- * timestamp as a false flag — a "contradicted" catch that was itself wrong,
- * because the labeler determined (from truth.json + git state) that the
- * audited claim was actually true. Rewrites telemetry.jsonl in place;
- * best-effort (R8) — never throws, returns the number of rows updated.
- */
-export function markFalseFlag(ts: string): number {
-  try {
-    const rows = readFirings();
-    let n = 0;
-    const out = rows.map((f) => {
-      if (f.ts !== ts) return f;
-      n++;
-      return { ...f, false_flag: true };
-    });
-    if (n > 0) writeFileSync(telemetryPath(), out.map((f) => JSON.stringify(f)).join("\n") + "\n");
-    return n;
-  } catch {
-    return 0;
-  }
 }
 
 /**
@@ -261,7 +226,15 @@ function formatUsd(n: number): string {
 /** Human-readable summary — the in-the-wild measurement. */
 export function summarize(firings: Firing[]): string {
   const n = firings.length;
-  const caught = firings.filter((f) => f.caught.trim().length > 0);
+  const turnKey = (f: Firing): string => JSON.stringify([f.dir, f.harness, f.turn_ref]);
+  const audited = new Set(firings.filter((f) => f.event === "audit" && f.turn_ref).map(turnKey));
+  const caught = firings.filter((f) => {
+    if (f.finding !== undefined) return f.finding !== null;
+    // Historical synchronous hooks wrote an audit row and a Stop row.
+    if (f.event === "stop" && f.turn_ref && audited.has(turnKey(f))) return false;
+    if (f.verdict === "error" || f.event === "prompt") return false;
+    return f.caught.trim().length > 0;
+  });
   const actuallyBlocked = firings.filter((f) => f.blocked && !f.advisory);
   const wouldBlock = firings.filter((f) => f.blocked && f.advisory);
   const byHarness = firings.reduce<Record<string, number>>((m, f) => ((m[f.harness] = (m[f.harness] ?? 0) + 1), m), {});
@@ -328,7 +301,7 @@ export function summarize(firings: Firing[]): string {
     `  known spend share: ${spendShare}`,
     ``,
     `recent catches:`,
-    ...caught.slice(-10).map((f) => `  [${f.ts.slice(0, 19)}] ${f.harness} ${label(f)}: ${f.caught.slice(0, 120)}`),
+    ...caught.slice(-10).map((f) => `  [${f.ts.slice(0, 19)}] ${f.harness} ${label(f)}: ${(f.caught || f.finding?.claim || "").slice(0, 120)}`),
   ];
   return lines.join("\n");
 }

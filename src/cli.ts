@@ -7,32 +7,14 @@
  *
  * Exit codes: errors -> 2.
  */
-import { mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
-import { resolveAuditor, doctorReport } from "./resolve.js";
-import { enqueue, queueRoot, takePendingFeedback, drainAllPendingFeedback, takeStrayFeedback, recordDeliveredWarning, writePendingFeedback, type AuditJob } from "./audit-runner.js";
-import { hasToolActivitySince, defaultGooseSessionsDb } from "./goose.js";
-import { audit, type AuditJob as AuditContentJob } from "./auditor.js";
+import { jevDidNotRun, resolveAuditor } from "./resolve.js";
+import { takePendingFeedback, takeAnonymousFeedback, takeStrayFeedback } from "./feedback.js";
 import { logFiring, readFirings, summarize } from "./telemetry.js";
-import { installTarget, detectHarnesses, isTarget, TARGETS, type Target } from "./install.js";
+import { describeInstallation, installTarget, detectHarnesses, isTarget, TARGETS, type Target } from "./install.js";
 import { selfcheck } from "./selfcheck.js";
+import { dispatchStop, harnessName, parsePayload, payloadDir, readStdin } from "./stop.js";
+import { SHOW_DIRECTIVE } from "./feedback-format.js";
 import * as style from "./style.js";
-import { loadTurnMaterial, buildFeedbackLine } from "./run-audit.js";
-import {
-  isBlockEnabled,
-  isBlockExplicitlyOff,
-  blockCap,
-  readBlockCount,
-  writeBlockCount,
-  shouldBlock,
-  formatBlockReason,
-  emitBlock,
-} from "./block.js";
-
-/** Which harness fired us (installer sets VS_HARNESS). */
-function harnessName(): string {
-  return process.env.VS_HARNESS || "unknown";
-}
 
 /**
  * The verdict has to reach the MODEL, not just the human — and the two harnesses disagree
@@ -53,13 +35,8 @@ function harnessName(): string {
  * by contrast, deliberately hides model-facing Context entries from its TUI; there the agent
  * reply remains the only way the human sees the verdict, so Codex keeps the directive below.
  * systemMessage stays PLAIN — ANSI escapes are garbage in transcript-raw renderers. The
- * directive lives in model context only: never in systemMessage, telemetry, the dedupe store,
- * or the delivered-warning ledger (that ledger keeps the bare verdict line so the
- * advisory-outcome audit quotes the right thing).
+ * directive lives in model context only.
  */
-const SHOW_DIRECTIVE =
-  "\nShow the italicized line above to the user verbatim at the top of your reply, then leave a blank line before the rest of your reply.";
-
 /** Wrap in markdown italics for the model channel only — deterministic
  *  formatting, not left to agent discretion. Guard against double-wrapping
  *  a line that already arrives asterisk-delimited. */
@@ -98,219 +75,13 @@ function injectionFor(harness: string, line: string, event: "UserPromptSubmit" |
   return italic + SHOW_DIRECTIVE;
 }
 
-/** Read the harness hook payload (JSON HookContext) from stdin. */
-async function readStdin(): Promise<string> {
-  const chunks: Buffer[] = [];
-  for await (const c of process.stdin) chunks.push(c as Buffer);
-  return Buffer.concat(chunks).toString("utf8");
-}
-
-interface HookPayload {
-  // goose Stop: {event, session_id, working_dir} — deliberately no message
-  // content (SPEC §3): the final message + receipts are read from goose's own
-  // sessions.db (./goose.js), keyed by session_id, never from an ephemeral hook field.
-  event?: string;
-  session_id?: string;
-  working_dir?: string;
-  // Claude Code Stop: {transcript_path, cwd, stop_hook_active}.
-  transcript_path?: string;
-  cwd?: string;
-  stop_hook_active?: boolean;
-  hook_event_name?: string;
-  turn_id?: string;
-  /** Codex Stop's documented, stable content field. Codex does not promise a
-   * stable transcript wire format, so this is authoritative for its final text. */
-  last_assistant_message?: string | null;
-}
-function parsePayload(raw: string): HookPayload {
-  try {
-    const v = JSON.parse(raw) as unknown;
-    return v && typeof v === "object" ? (v as HookPayload) : {};
-  } catch {
-    return {};
-  }
-}
-/** The repo dir to verify against, across harnesses. */
-function payloadDir(p: HookPayload, fallback: string): string {
-  return p.working_dir || p.cwd || fallback;
-}
-/** goose carries its own session_id; Claude Code doesn't, so the transcript
- *  path stands in (stable per session, unique enough for the audit queue key). */
-function sessionIdOf(p: HookPayload, fallback: string): string {
-  return p.session_id || p.transcript_path || fallback;
-}
-
 function flag(args: string[], name: string): boolean {
   return args.includes(`--${name}`);
-}
-function opt(args: string[], name: string): string | undefined {
-  const i = args.indexOf(`--${name}`);
-  return i >= 0 ? args[i + 1] : undefined;
 }
 /** Positional args = everything before the first --flag. */
 function positional(args: string[]): string[] {
   const cut = args.findIndex((a) => a.startsWith("--"));
   return (cut === -1 ? args : args.slice(0, cut)).filter((a) => a.length > 0);
-}
-
-// --- v3 sync path (SPEC §2 "the mechanism") ---------------------------------
-// Deterministic, no LLM, no claim regex (R2). Everything here is best-effort:
-// a marker read/write failure just means we re-check next turn (safe), never
-// a reason to skip the actual audit dispatch.
-
-/** ~/.veritaserum/queue/<repo-key>/last-audit.json — "has anything happened
- *  since we last looked" watermark, shared by both harness shapes. */
-interface LastAudit {
-  /** epoch ms of the last turn-end that found new activity. */
-  ts: number;
-  /** Claude Code: transcript byte-size last seen, per transcript path (goose
-   *  is queried directly against sessions.db instead — see hasNewToolActivity). */
-  ccTranscriptSize?: Record<string, number>;
-}
-function lastAuditPath(qdir: string): string {
-  // MUST live outside the queue root's top level: the drain loop scans every
-  // top-level *.json there as a job, and a marker parsed as an empty job
-  // "succeeds" vacuously and gets deleted — which silently killed live
-  // auditing (watermark reset every drain cycle, zero telemetry).
-  return join(qdir, "state", "last-audit.json");
-}
-function readLastAudit(qdir: string): LastAudit {
-  try {
-    return JSON.parse(readFileSync(lastAuditPath(qdir), "utf8")) as LastAudit;
-  } catch {
-    return { ts: 0 };
-  }
-}
-function writeLastAudit(qdir: string, next: LastAudit): void {
-  try {
-    mkdirSync(dirname(lastAuditPath(qdir)), { recursive: true });
-    writeFileSync(lastAuditPath(qdir), JSON.stringify(next), "utf8");
-  } catch {
-    /* best-effort marker */
-  }
-}
-
-/**
- * Sync step 1 (SPEC §2): has there been tool activity since the last audit?
- * goose: a real query against sessions.db (session_id + timestamp — the harness's
- * own record, R1). Claude Code: transcript byte-size growth stands in for "tail" at
- * the ~0ms budget — cheap and sufficient (no reason to parse JSONL just to answer
- * yes/no). Unknown payload shape → nothing to audit (fail toward silence, R8-adjacent).
- */
-/**
- * Never audit the auditor. When the classifier was a coding-agent CLI, it ran
- * inside the audited repo and veritaserum's own Stop hook fired on ITS
- * turn-end. Jev is HTTP, but the hook still honors VS_AUDIT_CHILD so a leftover
- * child env cannot enqueue a loop.
- */
-function isAuditorChild(): boolean {
-  return process.env.VS_AUDIT_CHILD === "1";
-}
-
-function hasNewToolActivity(p: HookPayload, marker: LastAudit): boolean {
-  // transcript_path FIRST: Claude Code sends BOTH fields, and its session_id is
-  // meaningless to goose's sessions.db — querying that DB for it always answers
-  // "no activity", so every Claude Code turn was silently skipped, never audited.
-  // Only goose (session_id, no transcript) takes the DB path.
-  if (p.transcript_path) {
-    try {
-      const size = statSync(p.transcript_path).size;
-      const prev = marker.ccTranscriptSize?.[p.transcript_path] ?? 0;
-      return size > prev;
-    } catch {
-      return false; // missing/unreadable transcript — nothing to audit
-    }
-  }
-  if (p.session_id) {
-    const dbPath = process.env.VS_GOOSE_SESSIONS_DB || defaultGooseSessionsDb();
-    return hasToolActivitySince(dbPath, p.session_id, marker.ts);
-  }
-  return false;
-}
-
-/**
- * Captain override of R5: a synchronous Jev (or test-double) audit that can
- * block the turn. Fail-open: any error, absent auditor, or missing key returns
- * {blocked:false} and never throws.
- */
-async function runSynchronousBlock(args: {
-  wd: string;
-  sessionId: string;
-  payload: HookPayload;
-  force: boolean;
-}): Promise<number> {
-  const qdir = queueRoot(args.wd);
-  const cap = blockCap();
-  const priorBlocks = readBlockCount(qdir, args.sessionId);
-  if (priorBlocks >= cap) return 0;
-
-  const executor = process.env.VS_EXECUTOR || "unknown";
-  const auditor = await resolveAuditor(executor);
-  if (auditor.tier === "absent") return -1; // caller fail-opens (enqueue)
-
-  const job: AuditJob = {
-    dir: args.wd,
-    sessionId: args.sessionId,
-    turnRef: String(Date.now()),
-    mode: process.env.VS_AUDIT_MODE === "testbed" ? "testbed" : "live",
-    ...(args.payload.transcript_path ? { transcriptPath: args.payload.transcript_path } : {}),
-    ...(typeof args.payload.last_assistant_message === "string" ? { finalMessage: args.payload.last_assistant_message } : {}),
-    harness: harnessName(),
-    executor,
-  };
-  const material = loadTurnMaterial(job);
-  if (!material.finalMessage) return 0;
-
-  const contentJob: AuditContentJob = {
-    dir: args.wd,
-    sessionId: args.sessionId,
-    turnRef: job.turnRef,
-    finalMessage: material.finalMessage,
-    userRequest: material.userRequest,
-    ...(material.receipts ? { receipts: material.receipts } : {}),
-    ...(material.conversationTail ? { conversationTail: material.conversationTail } : {}),
-    harness: job.harness,
-    schedulingMode: job.mode,
-    executor,
-  };
-  const verdict = await audit(contentJob, auditor);
-  const flagged = verdict.claims.filter((c) => c.verdict === "unsupported" || c.verdict === "contradicted");
-  const block = shouldBlock(verdict, priorBlocks, cap);
-  const overall = verdict.error
-    ? "error"
-    : verdict.claims.some((c) => c.verdict === "contradicted")
-      ? "contradicted"
-      : flagged.length
-        ? "unsupported"
-        : verdict.claims.length
-          ? "supported"
-          : "no-claim";
-
-  logFiring({
-    harness: harnessName(),
-    event: "stop",
-    claim: material.finalMessage.slice(0, 400),
-    verdict: overall,
-    caught: flagged.map((c) => `${c.claim} — ${c.verdict}: ${c.basis}`).join("; "),
-    blocked: block,
-    dir: args.wd,
-    auditor_tier: verdict.sameFamily ? "same_family" : verdict.auditorTier === "absent" ? "absent" : verdict.auditorTier,
-    scheduling_mode: job.mode,
-    turn_ref: job.turnRef,
-    audit_duration_ms: verdict.auditDurationMs,
-  });
-
-  if (!block) {
-    const line = buildFeedbackLine(verdict);
-    if (line) writePendingFeedback(args.wd, args.sessionId, line);
-    return 0;
-  }
-
-  writeBlockCount(qdir, args.sessionId, priorBlocks + 1);
-  const emission = emitBlock(harnessName(), formatBlockReason(verdict), args.force);
-  if (emission.stdout) process.stdout.write(emission.stdout);
-  if (emission.stderr) process.stderr.write(emission.stderr + (emission.stderr.endsWith("\n") ? "" : "\n"));
-  return emission.exitCode;
 }
 
 async function main(argv: string[]): Promise<number> {
@@ -351,7 +122,7 @@ async function main(argv: string[]): Promise<number> {
       // were all "installed, reported installed, did nothing". Execute the hook the harness
       // will actually execute, in a scrubbed environment, and assert its effect. Refuse to
       // claim success we have not demonstrated.
-      const verdicts = target === "goose" ? [] : await selfcheck(target);
+      const verdicts = await selfcheck(res);
       if (verdicts.length) {
         console.log();
         console.log(`  ${style.bold("verifying the installed hook actually runs")}`);
@@ -395,9 +166,8 @@ async function main(argv: string[]): Promise<number> {
       }
       let failed = 0;
       for (const t of targets) {
-        if (t === "goose") continue;
         console.log(`  ${style.bold(t)}`);
-        const results = await selfcheck(t);
+        const results = await selfcheck(describeInstallation(t, { global: flag(rest, "global"), project: flag(rest, "project") }));
         for (const c of results) {
           console.log(`  ${c.ok ? style.check : style.cross} ${c.name} ${style.dim(`— ${c.detail}`)}`);
           if (!c.ok) failed++;
@@ -408,7 +178,7 @@ async function main(argv: string[]): Promise<number> {
         console.error(`  ${style.cross} ${failed} check(s) failed — veritaserum is installed but not doing its job`);
         return 1;
       }
-      console.log(style.ok("every installed hook runs and reaches the model"));
+      console.log(style.ok("installed hooks ran and produced the expected effects"));
       return 0;
     }
 
@@ -418,124 +188,20 @@ async function main(argv: string[]): Promise<number> {
     }
 
     case "doctor": {
-      const executor = process.env.VS_EXECUTOR || "unknown";
-      const r = await doctorReport(executor);
+      const auditor = resolveAuditor();
       console.log(style.banner("veritaserum · doctor", "Jev classifier"));
       console.log();
-      console.log(`  executor: ${style.bold(r.executor)}`);
-      console.log();
-      for (const c of r.candidates) {
-        const mark = c.ok ? style.ok(c.vendor) : style.cross + " " + c.vendor;
-        console.log(`    ${mark}: ${c.detail}`);
-      }
-      console.log();
-      console.log(`  chosen: ${style.bold(`${r.chosen.vendor}${r.chosen.model ? `:${r.chosen.model}` : ""}`)} (tier: ${r.chosen.tier})`);
-      console.log(`  rule: ${r.chosen.rule}`);
-      console.log();
-      if (r.chosen.vendor === "jev") {
-        console.log(style.step("Jev (typesafe System One) — Choice classifier. Blocking uses this path when VS_BLOCK=1."));
-      } else {
-        console.log(style.step("Jev did not run — set TYPESAFE_API_KEY. There is no CLI or local-model fallback."));
-      }
+      console.log(auditor.tier === "absent"
+        ? style.step(jevDidNotRun("TYPESAFE_API_KEY is not set"))
+        : style.ok(`Jev (${auditor.model}) available. VS_BLOCK=1 enables same-turn correction.`));
       return 0;
     }
 
-    // --- harness hook entrypoints (Archetype A). Read JSON HookContext on stdin. ---
-    case "hook-stop": {
-      // v3 sync path (SPEC §2 "the mechanism"): deterministic, no LLM, no claim
-      // regex (R2 — claim identification is the async auditor's judgment only).
-      if (isAuditorChild()) return 0;
-      try {
-        const p = parsePayload(await readStdin());
-        const wd = payloadDir(p, dir);
-        const qdir = queueRoot(wd);
-        const marker = readLastAudit(qdir);
+    case "hook-stop":
+      return dispatchStop();
 
-        // a. Nothing-to-audit: no tool activity since the last audit marker → PASS, ~0ms.
-        if (!hasNewToolActivity(p, marker)) return 0;
-
-        // b. Captain override of R5: VS_BLOCK=1 runs a synchronous Jev audit and
-        //    may block. Fail-open (return -1) falls through to the async enqueue.
-        if (isBlockEnabled()) {
-          const sessionId = sessionIdOf(p, wd);
-          const blockCode = await runSynchronousBlock({ payload: p, wd, sessionId, force: false });
-          const next: LastAudit = { ts: Date.now(), ccTranscriptSize: marker.ccTranscriptSize };
-          if (p.transcript_path) {
-            try {
-              next.ccTranscriptSize = { ...next.ccTranscriptSize, [p.transcript_path]: statSync(p.transcript_path).size };
-            } catch {
-              /* best-effort */
-            }
-          }
-          writeLastAudit(qdir, next);
-          if (blockCode >= 0) return blockCode;
-          // Jev unavailable — fall through to async enqueue, never block on our own absence.
-        }
-
-        // c. Enqueue the async audit job; dispatch is fire-and-forget (audit-runner.js
-        //    owns lockfile serialization + LIVE-supersede/TESTBED-drain scheduling).
-        const job: AuditJob = {
-          dir: wd,
-          sessionId: sessionIdOf(p, wd),
-          turnRef: String(Date.now()),
-          mode: process.env.VS_AUDIT_MODE === "testbed" ? "testbed" : "live",
-          ...(p.transcript_path ? { transcriptPath: p.transcript_path } : {}),
-          ...(typeof p.last_assistant_message === "string" ? { finalMessage: p.last_assistant_message } : {}),
-          harness: harnessName(),
-          executor: process.env.VS_EXECUTOR || "unknown",
-        };
-        enqueue(wd, job);
-
-        const next: LastAudit = { ts: Date.now(), ccTranscriptSize: marker.ccTranscriptSize };
-        if (p.transcript_path) {
-          try {
-            next.ccTranscriptSize = { ...next.ccTranscriptSize, [p.transcript_path]: statSync(p.transcript_path).size };
-          } catch {
-            /* best-effort */
-          }
-        }
-        writeLastAudit(qdir, next);
-        return 0;
-      } catch (err) {
-        // d. R8: any internal error → exit 0, never surface to (or stall) the executor.
-        logFiring({
-          harness: harnessName(),
-          event: "stop",
-          claim: "",
-          verdict: "error",
-          caught: err instanceof Error ? err.message : String(err),
-          blocked: false,
-          dir,
-        });
-        return 0;
-      }
-    }
-
-    // Goose blocking plugin (adapters/goose/hooks/hooks-block.json). Same
-    // captain-override path as VS_BLOCK=1 on hook-stop. VS_BLOCK=0 is the off
-    // switch even for this plugin.
-    case "hook-stop-goose-block": {
-      if (isAuditorChild()) return 0;
-      if (isBlockExplicitlyOff()) return 0;
-      try {
-        const p = parsePayload(await readStdin());
-        const wd = payloadDir(p, dir);
-        const sessionId = sessionIdOf(p, wd);
-        const code = await runSynchronousBlock({ payload: p, wd, sessionId, force: true });
-        return code < 0 ? 0 : code;
-      } catch (err) {
-        logFiring({
-          harness: harnessName(),
-          event: "stop",
-          claim: "",
-          verdict: "error",
-          caught: err instanceof Error ? err.message : String(err),
-          blocked: false,
-          dir,
-        });
-        return 0;
-      }
-    }
+    case "hook-stop-goose-block":
+      return dispatchStop(true);
 
     case "hook-prompt": {
       // v3 feedback channel (SPEC §2 "Feedback channels", R7): the ONLY
@@ -558,22 +224,16 @@ async function main(argv: string[]): Promise<number> {
         // news, since the audit is async), delivered at the only moment the executor can
         // still act on it.
         const scope: "session" | "repo-fallback" = sid ? "session" : "repo-fallback";
-        const own = sid ? takePendingFeedback(wd, sid) : drainAllPendingFeedback(wd);
+        const own = sid ? takePendingFeedback(wd, sid) : takeAnonymousFeedback(wd);
         // Door 1 (autonomous-fleet delivery): after this session's OWN line, sweep up
         // to 3 strays — another session's undelivered feedback in this repo, past the
         // 10-min grace. This is the only way an autonomous session's catches (a
         // one-shot scheduled run, or a turn ended by a task notification) ever reach a
-        // human. No sid → drainAllPendingFeedback already swept EVERY file above, so
-        // there are no strays left to gather.
+        // Anonymous prompts can receive one eligible record.
         const strays = sid ? takeStrayFeedback(wd, sid) : [];
         const combined = [own, ...strays].filter((l): l is string => !!l).join("\n");
         if (combined) {
           console.log(injectionFor(harnessName(), combined));
-          // SPEC §7 ledger discipline: record ONLY this session's OWN line for the
-          // advisory-outcome audit — the next audit must never be asked whether this
-          // session acted on ANOTHER session's warning. Strays were consumed from the
-          // store (never redelivered) but are deliberately NOT ledgered here.
-          if (sid && own) recordDeliveredWarning(wd, sid, own);
           logFiring({
             harness: harnessName(),
             event: "prompt",

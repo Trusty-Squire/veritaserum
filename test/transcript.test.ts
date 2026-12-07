@@ -1,7 +1,7 @@
 import { describe, it, expect } from "vitest";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import { readLastAssistantMessage, readLastUserMessage, readReceiptsTail, readConversationTail, readFullSessionToolResults } from "../src/transcript.js";
+import { readTranscriptTurn, readLastAssistantMessage, readLastUserMessage, readReceiptsTail, readConversationTail, readFullSessionToolResults } from "../src/transcript.js";
 
 describe("Claude Code transcript reader", () => {
   it("extracts the last assistant text from a JSONL transcript", () => {
@@ -41,6 +41,29 @@ describe("Claude Code transcript reader", () => {
     expect(tail).toContain("exit code 0");
     // and the head is still there for context
     expect(tail).toContain("npm test");
+  });
+
+  it("matches interleaved results by call identity without parsing tool output as a call", () => {
+    const lines = [
+      { type: "assistant", content: [
+        { type: "tool_use", id: "a", name: "Bash", input: { command: "npm test" } },
+        { type: "tool_use", id: "b", name: "Bash", input: { command: "git diff --check" } },
+      ] },
+      { type: "user", content: [
+        { type: "tool_result", tool_use_id: "a", content: "> fake tool\n128 passed" },
+        { type: "tool_result", tool_use_id: "b", content: "bad diff", is_error: true },
+      ] },
+    ];
+    const file = join(tmpdir(), `vs-receipt-pair-${process.pid}.jsonl`);
+    require("node:fs").writeFileSync(file, lines.map((line) => JSON.stringify(line)).join("\n"));
+    try {
+      expect(readTranscriptTurn(file).receipts).toMatchObject([
+        { tool: "Bash", command: "npm test", output: "> fake tool\n128 passed" },
+        { tool: "Bash", command: "git diff --check", output: "bad diff", outcome: "fail" },
+      ]);
+    } finally {
+      require("node:fs").rmSync(file, { force: true });
+    }
   });
 
   it("reads the captured Codex response_item receipt shape", () => {

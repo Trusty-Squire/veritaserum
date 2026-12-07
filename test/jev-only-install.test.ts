@@ -94,7 +94,7 @@ afterEach(async () => {
 
 describe("fresh install — Jev is the only classifier", () => {
   it("with no key, a load-bearing turn reports that Jev did not run — it does not pick a PATH CLI or silently succeed", async () => {
-    const auditor = await resolveAuditor("unknown");
+    const auditor = resolveAuditor();
     expect(auditor.vendor).toBe("none");
     expect(auditor.tier).toBe("absent");
 
@@ -142,7 +142,7 @@ describe("fresh install — Jev is the only classifier", () => {
 
     const firings = readFirings().filter((f) => f.event === "audit");
     expect(firings.length).toBeGreaterThanOrEqual(1);
-    expect(firings[0]!.caught).toMatch(/jev did not run/i);
+    expect(firings[0]!.error).toMatch(/jev did not run/i);
     expect(firings[0]!.verdict).toBe("error");
     expect(["jev", "none", undefined]).toContain(firings[0]!.auditor_vendor);
 

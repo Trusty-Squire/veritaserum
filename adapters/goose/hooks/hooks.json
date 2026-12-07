@@ -1,9 +1,14 @@
 {
-  "_comment": "veritaserum goose adapter (Open Plugins hooks spec). goose auto-discovers <plugin-root>/hooks/hooks.json for any enabled plugin — no config.yaml editing. v3 (SPEC.md §2/§3): only Stop is wired. There is deliberately no UserPromptSubmit hook — v3 has no prompt-time challenge, and goose has no injection channel at prompt time.",
+  "_comment": "Goose plugin Stop hook. VS_BLOCK enables same-turn correction.",
   "hooks": {
     "Stop": [
       {
-        "hooks": [{ "type": "command", "command": "${PLUGIN_ROOT}/scripts/vs-stop.sh" }]
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"${PLUGIN_ROOT}/scripts/vs-stop.sh\""
+          }
+        ]
       }
     ]
   }
