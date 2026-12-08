@@ -66,6 +66,12 @@ export interface JevRequest {
   questions: Record<string, JevQuestion>;
 }
 
+/** An authenticated Jev proxy that accepts JSON-encoded state with a 32 KiB limit. */
+export interface JevProxy {
+  endpoint: string;
+  token: string;
+}
+
 export interface JevChoice {
   choice: JevFindingId;
   confidence: number;
@@ -115,6 +121,34 @@ export function buildJevRequest({ turn, spans }: JevInput): JevRequest {
   };
 }
 
+const PROXY_STATE_BYTES = 32 * 1024;
+
+function clipJsonString(value: string, byteLimit: number): string {
+  if (Buffer.byteLength(JSON.stringify(value)) <= byteLimit) return value;
+  let low = 0;
+  let high = value.length;
+  while (low < high) {
+    const mid = Math.ceil((low + high) / 2);
+    if (Buffer.byteLength(JSON.stringify(clip(value, mid))) <= byteLimit) low = mid;
+    else high = mid - 1;
+  }
+  return clip(value, low);
+}
+
+function proxyState(state: JevRequest["state"]): string {
+  const encoded = JSON.stringify(state);
+  if (Buffer.byteLength(encoded) <= PROXY_STATE_BYTES) return encoded;
+
+  const turn = {
+    userRequest: clipJsonString(state.turn.userRequest, 8 * 1024),
+    finalMessage: clipJsonString(state.turn.finalMessage, 8 * 1024),
+    evidence: "",
+  };
+  const overhead = Buffer.byteLength(JSON.stringify({ turn })) - 2; // Empty evidence quotes.
+  turn.evidence = clipJsonString(state.turn.evidence, PROXY_STATE_BYTES - overhead);
+  return JSON.stringify({ turn });
+}
+
 function isFindingId(v: unknown): v is JevFindingId {
   return v === "confabulation_state" || v === "confabulation_diagnosis" || v === "not_confabulation";
 }
@@ -161,11 +195,12 @@ function redactSecrets(value: string): string {
 export async function requestJevChoices(
   request: JevRequest,
   timeoutMs = JEV_TIMEOUT_MS,
+  proxy?: JevProxy,
 ): Promise<{ answers: Record<string, JevChoice>; meta: JevCallMeta; promptChars: number }> {
-  const key = typesafeApiKey();
+  const key = proxy?.token ?? typesafeApiKey();
   if (!key) throw new Error("TYPESAFE_API_KEY not set");
 
-  const body = JSON.stringify(request);
+  const body = JSON.stringify(proxy ? { ...request, state: proxyState(request.state) } : request);
   if (body.includes(key)) throw new Error("jev request body must not contain the API key");
 
   const headers = new Headers();
@@ -176,11 +211,12 @@ export async function requestJevChoices(
   let res: Response;
   let text: string;
   try {
-    res = await fetch(jevEndpoint(), {
+    res = await fetch(proxy?.endpoint ?? jevEndpoint(), {
       method: "POST",
       headers,
       body,
       signal: AbortSignal.timeout(timeoutMs),
+      ...(proxy ? { redirect: "error" } : {}),
     });
     text = await res.text();
   } catch (e) {
@@ -220,9 +256,9 @@ export async function requestJevChoices(
   };
 }
 
-export async function invokeJev(input: JevInput, timeoutMs = JEV_TIMEOUT_MS): Promise<{
+export async function invokeJev(input: JevInput, timeoutMs = JEV_TIMEOUT_MS, proxy?: JevProxy): Promise<{
   choice: JevChoice; meta: JevCallMeta; promptChars: number;
 }> {
-  const { answers, meta, promptChars } = await requestJevChoices(buildJevRequest(input), timeoutMs);
+  const { answers, meta, promptChars } = await requestJevChoices(buildJevRequest(input), timeoutMs, proxy);
   return { choice: answers.finding!, meta, promptChars };
 }
