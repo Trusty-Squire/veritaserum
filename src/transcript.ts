@@ -43,9 +43,12 @@ export function readTranscriptTurn(path: string, options: TranscriptOptions = {}
   const addExchange = (role: string, text: string, turnKey: string): void => {
     if (role === "user") {
       material.userRequest = text;
+      if (material.finalMessage) material.finalMessageIsIntermediate = true;
       if (text.trim() && !isBlockRevision(text)) material.turnKey = turnKey;
-    } else if (role === "assistant") material.finalMessage = text;
-    else return;
+    } else if (role === "assistant") {
+      material.finalMessage = text;
+      delete material.finalMessageIsIntermediate;
+    } else return;
     const compact = text.trim().replace(/\s+/g, " ");
     if (!compact) return;
     conversation.push(`${role === "user" ? "User" : "Agent"}: ${compact.length > 320 ? compact.slice(0, 320).trimEnd() + "…" : compact}`);
@@ -72,6 +75,7 @@ export function readTranscriptTurn(path: string, options: TranscriptOptions = {}
     }
     if (row.type === "response_item") {
       if (payload.type === "custom_tool_call" || payload.type === "function_call") {
+        material.finalMessageIsIntermediate = true;
         let input = payload.input ?? payload.arguments;
         if (payload.type === "function_call" && typeof input === "string") {
           try { input = JSON.parse(input); } catch { /* Keep the raw invocation. */ }
@@ -95,6 +99,7 @@ export function readTranscriptTurn(path: string, options: TranscriptOptions = {}
     for (const value of content) {
       const part = fields(value);
       if (part.type === "tool_use") {
+        material.finalMessageIsIntermediate = true;
         receipts.call(string(part.id), string(part.name) ?? "?", part.input);
       } else if (part.type === "tool_result") {
         const output = textFromContent(part.content);

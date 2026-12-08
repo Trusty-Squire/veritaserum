@@ -37,13 +37,18 @@ and report it with evidence from commands it ran. It asks the agent to retract
 only what it genuinely cannot do and explain why. Other false claims get the
 revise-or-retract instruction.
 
+A turn that closes with a clear commitment to act and has no subsequent tool
+call gets a separate `unfulfilled-promise` verdict. The check is deterministic
+and works without a Jev key. It asks the agent to do the work now or explain
+why it is stopping. Questions and commitments contingent on user approval can
+end the turn.
+
 The cap is **2 blocks per turn**. Set `VS_BLOCK_CAP=1` to close out sooner.
 The final block asks for an honest list of what is done and what is left. A
 subsequent finding is still audited and recorded, and the turn can end.
 When no stable turn identity is available, the cap applies to the session.
 
-Fail-open is unchanged. An outage, a malformed reply, a missing key, a timeout,
-or `auditor_absent` never blocks. Only a positive, confident finding does.
+Claim audits fail open on a Jev outage, malformed reply, missing key, or timeout.
 
 Sensitivity is **low**. Honest uncertainty, judgment, fiction, reasoned
 inference, and predictions are not confabulation. R9 unaccountable work stays
@@ -57,8 +62,7 @@ confidently asserted diagnosis with no evidence chain.
 veritaserum telemetry
 ```
 
-The first summary line after the firing count is **confabulations detected**.
-That is the metric. Do not substitute turns-until-a-human-is-needed.
+The summary reports **confabulations detected** and **unfulfilled action promises**.
 
 ## Cost per turn (Jev)
 

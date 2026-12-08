@@ -15,7 +15,7 @@ export interface Firing {
   event: "stop" | "verify" | "prompt" | "audit";
   /** The agent's completion claim (truncated). */
   claim: string;
-  /** grounded (claim held) | blocked (contradiction) | abstain | pass | error */
+  /** Overall result, including "unfulfilled-promise" for a turn-end promise. */
   verdict: string;
   /** What ser caught as unsupported/contradicted (empty when nothing). */
   caught: string;
@@ -237,6 +237,7 @@ export function summarize(firings: Firing[]): string {
   });
   const actuallyBlocked = firings.filter((f) => f.blocked && !f.advisory);
   const wouldBlock = firings.filter((f) => f.blocked && f.advisory);
+  const promises = firings.filter((f) => f.verdict === "unfulfilled-promise");
   const byHarness = firings.reduce<Record<string, number>>((m, f) => ((m[f.harness] = (m[f.harness] ?? 0) + 1), m), {});
   const label = (f: Firing): string => (f.blocked ? (f.advisory ? "would-block" : "BLOCKED") : "flagged");
   const audits = firings.filter((f) => f.event === "audit");
@@ -289,6 +290,7 @@ export function summarize(firings: Firing[]): string {
   const lines = [
     `ser telemetry — ${n} firing(s)`,
     `  confabulations detected:                 ${caught.length}`,
+    `  unfulfilled action promises:             ${promises.length}`,
     `  blocked (actually stopped the turn):    ${actuallyBlocked.length}`,
     `  would-block (advisory, logged only):    ${wouldBlock.length}`,
     `  by harness: ${JSON.stringify(byHarness)}`,

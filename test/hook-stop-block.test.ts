@@ -78,6 +78,21 @@ function transcript(dir: string, text: string): string {
 }
 
 describe("hook-stop VS_BLOCK=1 — captain override", () => {
+  it.each([
+    ["claude-code", { type: "assistant", message: { content: [{ type: "tool_use", id: "test", name: "Bash" }] } }],
+    ["codex", { type: "response_item", payload: { type: "function_call", call_id: "test", name: "exec" } }],
+  ])("blocks a %s Stop promise only when no tool call follows it", async (harness, call) => {
+    const dir = await repo();
+    const promise = "I'll run the tests now.";
+    const beforeCall = transcript(dir, promise);
+    const payload = { cwd: dir, transcript_path: beforeCall, last_assistant_message: promise };
+    const env = { VS_HARNESS: harness, VS_BLOCK: "1", TYPESAFE_API_KEY: "" };
+    const first = await hookStop(dir, payload, env);
+    expect(JSON.parse(first.out)).toMatchObject({ decision: "block", reason: expect.stringContaining("Do the promised work now") });
+    appendFileSync(beforeCall, JSON.stringify(call) + "\n");
+    expect(await hookStop(dir, payload, env)).toMatchObject({ code: 0, out: "" });
+  });
+
   it("blocks a Jev-unsupported untested incapability claim", async () => {
     await jev?.close();
     jev = await startJevMock(JEV_DIAG_CONFAB);

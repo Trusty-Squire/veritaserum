@@ -21,7 +21,8 @@ export function loadTurnMaterial(job: AuditJob): TurnMaterial {
     return { finalMessage: job.finalMessage, userRequest: job.userRequest ?? "" };
   }
   const session = readGooseSession(job.sessionId);
-  return { finalMessage: session.finalAssistantMessage ?? "", userRequest: session.userRequest ?? "", receipts: session.receipts, turnKey: session.turnKey };
+  return { finalMessage: session.finalAssistantMessage ?? "", finalMessageIsIntermediate: session.finalMessageIsIntermediate,
+    userRequest: session.userRequest ?? "", receipts: session.receipts, turnKey: session.turnKey };
 }
 
 export const runAudit: RunAudit = async (job) => {

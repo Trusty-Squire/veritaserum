@@ -94,6 +94,7 @@ export function gooseActivity(nameOrId: string, dbPath = defaultGooseSessionsDb(
 
 export interface GooseSession {
   finalAssistantMessage: string | null;
+  finalMessageIsIntermediate?: boolean;
   userRequest: string | null;
   turnKey?: string;
   /** Last N tool call/result messages as compact text, capped (never throws building it). */
@@ -123,15 +124,20 @@ export function readGooseSession(sessionId: string, dbPath: string = defaultGoos
     if (!rows.length) return EMPTY_SESSION;
 
     let finalAssistantMessage: string | null = null;
+    let finalMessageIsIntermediate = false;
     let userRequest: string | null = null;
     let turnKey: string | undefined;
     const collected = new Receipts();
     for (const row of rows) {
       const blocks = parseContentJson(row.content_json);
       const text = textFromContent(blocks, "\n");
-      if (text && row.role === "assistant") finalAssistantMessage = text;
+      if (text && row.role === "assistant") {
+        finalAssistantMessage = text;
+        finalMessageIsIntermediate = false;
+      }
       if (text && row.role === "user" && !blocks.some(isToolBlock)) {
         userRequest = text;
+        if (finalAssistantMessage) finalMessageIsIntermediate = true;
         if (!isBlockRevision(text)) turnKey = String(row.id);
       }
       for (const block of blocks) {
@@ -139,6 +145,7 @@ export function readGooseSession(sessionId: string, dbPath: string = defaultGoos
         if (block?.type === "thinking") {
           collected.thinking(typeof block.thinking === "string" ? block.thinking : block.text ?? "");
         } else if (block?.type === "toolRequest") {
+          finalMessageIsIntermediate = true;
           const call = block.toolCall as { value?: { name?: string; arguments?: unknown } } | undefined;
           if (call?.value) collected.call(id, call.value.name ?? "?", call.value.arguments);
         } else if (block?.type === "toolResponse") {
@@ -152,6 +159,7 @@ export function readGooseSession(sessionId: string, dbPath: string = defaultGoos
     }
     const receipts = collected.tail(RECEIPTS_TAIL_CAP_BYTES, RECEIPTS_LOOKBACK_MESSAGES);
     return { finalAssistantMessage, userRequest, receiptsTail: renderReceipts(receipts) || null,
+      ...(finalMessageIsIntermediate ? { finalMessageIsIntermediate } : {}),
       ...(turnKey !== undefined ? { turnKey } : {}), ...(receipts.length ? { receipts } : {}) };
   } catch {
     return EMPTY_SESSION;

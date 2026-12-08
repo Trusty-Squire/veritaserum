@@ -1,10 +1,10 @@
 /** Native stop audit for Pi extensions. The caller delivers any revision message. */
-import { auditTurn, type AuditJob, type AuditVerdict } from "./auditor.js";
+import { auditTurn, type AuditVerdict } from "./auditor.js";
 import { isBlockEnabled } from "./block.js";
 import type { JevProxy } from "./jev.js";
 import { resolveAuditor } from "./resolve.js";
 import { createHash, randomUUID } from "node:crypto";
-import { isBlockRevision, Receipts, textFromContent } from "./turn-material.js";
+import { isBlockRevision, Receipts, textFromContent, type TurnMaterial } from "./turn-material.js";
 
 export type { AuditVerdict, ClaimVerdict } from "./auditor.js";
 export type { JevProxy } from "./jev.js";
@@ -48,10 +48,11 @@ function contentParts(content: unknown): readonly PiContentPart[] {
 
 const PI_TURN_MARKER = "veritaserum (turn): ";
 
-function turnMaterial(messages: readonly PiMessage[]): Pick<AuditJob, "finalMessage" | "userRequest" | "receipts"> & { turnKey?: string } {
+function turnMaterial(messages: readonly PiMessage[]): TurnMaterial {
   const receipts = new Receipts();
   const bashCalls = new Set<string>();
   let finalMessage = "";
+  let finalMessageIsIntermediate = false;
   let userRequest = "";
   let turnKey: string | undefined;
 
@@ -76,7 +77,9 @@ function turnMaterial(messages: readonly PiMessage[]): Pick<AuditJob, "finalMess
     } else if (message.role === "assistant") {
       const incomplete = message.stopReason === "error" || message.stopReason === "aborted";
       finalMessage = incomplete ? "" : textFromContent(message.content, "\n");
-      for (const part of contentParts(message.content)) {
+      const parts = contentParts(message.content);
+      finalMessageIsIntermediate = message.stopReason === "toolUse" || parts.some((part) => part?.type === "toolCall");
+      for (const part of parts) {
         if (part?.type !== "toolCall" || !part.id || !part.name) continue;
         receipts.call(part.id, part.name, part.arguments);
         if (part.name === "bash") bashCalls.add(part.id);
@@ -90,7 +93,7 @@ function turnMaterial(messages: readonly PiMessage[]): Pick<AuditJob, "finalMess
     }
   }
 
-  return { finalMessage, userRequest, receipts: receipts.tail(64 * 1024), turnKey };
+  return { finalMessage, finalMessageIsIntermediate, userRequest, receipts: receipts.tail(64 * 1024), turnKey };
 }
 
 /** Audit the final assistant reply and return a block reason when revision is due. */

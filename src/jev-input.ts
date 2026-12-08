@@ -75,7 +75,7 @@ interface RawSpan {
 }
 
 /** Split on line boundaries and sentence terminators while retaining offsets. */
-function sentenceSpans(source: string): RawSpan[] {
+export function sentenceSpans(source: string): RawSpan[] {
   const spans: RawSpan[] = [];
   let lineStart = 0;
   let inFence = false;
