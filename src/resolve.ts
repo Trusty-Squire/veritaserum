@@ -1,6 +1,6 @@
 /** Resolve Jev availability and return one typed classification per invocation. */
 import type { ClaimVerdict } from "./auditor.js";
-import { invokeJev, isConfidentConfabulation, JEV_MODEL, type JevChoice, type JevInput } from "./jev.js";
+import { invokeJev, isConfidentConfabulation, JEV_MODEL, type JevChoice, type JevInput, type JevProxy } from "./jev.js";
 import type { LoadBearingReason } from "./jev-input.js";
 import { typesafeApiKey } from "./llm.js";
 
@@ -64,8 +64,9 @@ export function classifyChoice(answer: JevChoice, input: JevInput): AuditClassif
   }] };
 }
 
-export function resolveAuditor(): Auditor {
-  if (!typesafeApiKey()) {
+export function resolveAuditor(proxy?: JevProxy): Auditor {
+  const direct = typesafeApiKey();
+  if (!direct && !proxy?.token) {
     return {
       tier: "absent",
       vendor: "none",
@@ -79,7 +80,7 @@ export function resolveAuditor(): Auditor {
     vendor: "jev",
     model: JEV_MODEL,
     async invoke(input) {
-      const { choice, meta, promptChars } = await invokeJev(input);
+      const { choice, meta, promptChars } = await invokeJev(input, undefined, direct ? undefined : proxy);
       const model = meta.model ?? JEV_MODEL;
       const usage: AuditorUsage = meta.inputTokens !== undefined && meta.outputTokens !== undefined
         ? { status: "reported", model, inputTokens: meta.inputTokens, outputTokens: meta.outputTokens, costUsd: meta.costUsd }

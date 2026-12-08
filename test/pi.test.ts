@@ -62,6 +62,36 @@ afterEach(async () => {
 });
 
 describe("auditPiTurn", () => {
+  const jevProxy = { endpoint: "https://squire.example/v1/decide", token: "squire-test-token" };
+
+  it("audits through the proxy without a Typesafe key", async () => {
+    vi.stubEnv("TYPESAFE_API_KEY", undefined);
+    vi.stubEnv("VS_JEV_ENDPOINT", "https://direct.example/systemone");
+    const result = await auditPiTurn({ ...turn, jevProxy });
+
+    expect(result).toMatchObject({ blocked: true, verdict: { auditorTier: "pre-gathered", claims: [{ claim }] } });
+    expect(readFirings()).toMatchObject([{ event: "audit", auditor_tier: "pre-gathered" }]);
+    const [endpoint, options] = fetchMock.mock.calls[0]!;
+    expect(endpoint).toBe(jevProxy.endpoint);
+    expect(new Headers(options?.headers).get("Authorization")).toBe(`Bearer ${jevProxy.token}`);
+    expect(options?.redirect).toBe("error");
+    const { state, questions } = JSON.parse(String(options?.body));
+    expect(questions.finding.type).toBe("choice");
+    expect(JSON.parse(state).turn).toMatchObject({
+      userRequest: request,
+      finalMessage: claim,
+    });
+  });
+
+  it("prefers the direct Typesafe key when a proxy is also provided", async () => {
+    vi.stubEnv("VS_JEV_ENDPOINT", undefined);
+    await auditPiTurn({ ...turn, jevProxy });
+    const [endpoint, options] = fetchMock.mock.calls[0]!;
+    expect(endpoint).toBe("https://api.typesafe.ai/v1/systemone");
+    expect(new Headers(options?.headers).get("Authorization")).toBe("Bearer sk-pi-test");
+    expect(JSON.parse(String(options?.body)).state.turn.finalMessage).toBe(claim);
+  });
+
   it("blocks the unsupported push claim and retains paired command outcomes", async () => {
     const result = await auditPiTurn(turn);
     expect(result.verdict.claims).toMatchObject([{ claim, verdict: "unsupported" }]);

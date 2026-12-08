@@ -1,11 +1,13 @@
 /** Native stop audit for Pi extensions. The caller delivers any revision message. */
 import { auditTurn, type AuditJob, type AuditVerdict } from "./auditor.js";
 import { isBlockEnabled } from "./block.js";
+import type { JevProxy } from "./jev.js";
 import { resolveAuditor } from "./resolve.js";
 import { createHash, randomUUID } from "node:crypto";
 import { isBlockRevision, Receipts, textFromContent } from "./turn-material.js";
 
 export type { AuditVerdict, ClaimVerdict } from "./auditor.js";
+export type { JevProxy } from "./jev.js";
 
 /** The fields read from Pi's AgentMessage union, including extension messages. */
 export interface PiMessage {
@@ -24,6 +26,8 @@ export interface PiTurnOptions {
   messages: readonly PiMessage[];
   /** Defaults to VS_BLOCK. */
   blocking?: boolean;
+  /** Used when TYPESAFE_API_KEY is unset. */
+  jevProxy?: JevProxy;
 }
 
 export type PiTurnResult =
@@ -90,8 +94,8 @@ function turnMaterial(messages: readonly PiMessage[]): Pick<AuditJob, "finalMess
 }
 
 /** Audit the final assistant reply and return a block reason when revision is due. */
-export async function auditPiTurn({ cwd, sessionId, messages, blocking }: PiTurnOptions): Promise<PiTurnResult> {
-  const auditor = resolveAuditor();
+export async function auditPiTurn({ cwd, sessionId, messages, blocking, jevProxy }: PiTurnOptions): Promise<PiTurnResult> {
+  const auditor = resolveAuditor(jevProxy);
   const { turnKey, ...material } = turnMaterial(messages);
   const { verdict, blocked, revisionMessage } = await auditTurn(
     { dir: cwd, sessionId, turnRef: randomUUID(), ...material, harness: "pi" },

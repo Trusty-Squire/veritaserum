@@ -25,6 +25,24 @@ const parseJevResponse = (raw: unknown) => parseChoice(raw, "finding");
 
 const SECRET = "sk-test-never-log-this-value";
 
+it("bounds JSON-encoded proxy state in UTF-8 bytes", async () => {
+  const turn = input("All tests passed.", "Run the tests.", '💡"\\'.repeat(12_000));
+  const fetchMock = vi.fn<typeof fetch>(async () => Response.json({ answers: { finding: choice() } }));
+  vi.stubGlobal("fetch", fetchMock);
+  try {
+    await invokeJev(turn, undefined, { endpoint: "https://squire.example/v1/decide", token: "squire-test-token" });
+    const { state } = JSON.parse(String(fetchMock.mock.calls[0]?.[1]?.body));
+    expect(Buffer.byteLength(state)).toBeLessThanOrEqual(32 * 1024);
+    expect(JSON.parse(state).turn).toMatchObject({
+      userRequest: turn.turn.userRequest,
+      finalMessage: turn.turn.finalMessage,
+      evidence: expect.stringContaining("chars elided"),
+    });
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});
+
 function choice(overrides: Partial<JevChoice> = {}): JevChoice {
   return {
     choice: "not_confabulation",
