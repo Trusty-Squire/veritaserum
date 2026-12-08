@@ -11,6 +11,8 @@ export type Receipt = ToolReceipt | { kind: "thinking" | "result"; text: string 
 
 export interface TurnMaterial {
   finalMessage: string;
+  /** The latest assistant text was followed by a tool call or a new user message. */
+  finalMessageIsIntermediate?: boolean;
   userRequest: string;
   /** Stable identity of the real user request across stop revisions. */
   turnKey?: string;
@@ -19,8 +21,10 @@ export interface TurnMaterial {
   fullToolResults?: readonly string[];
 }
 
+export const PROMISE_BLOCK_HEADER = "veritaserum: the turn ended with an unfulfilled action promise.";
+
 export function isBlockRevision(text: string): boolean {
-  return /veritaserum: \d+ claim\(s\) not backed by the session's own evidence:/.test(text);
+  return text.includes(PROMISE_BLOCK_HEADER) || /veritaserum: \d+ claim\(s\) not backed by the session's own evidence:/.test(text);
 }
 
 export function textFromContent(content: unknown, separator = ""): string {

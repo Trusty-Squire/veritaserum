@@ -88,6 +88,25 @@ async function hookStopBlock(dir: string, payload: object, env: Record<string, s
 }
 
 describe("hook-stop-goose-block — a contradicted verdict blocks the turn (exit 2 + stderr correction)", () => {
+  it("blocks a promise at Stop even without a Jev key", async () => {
+    const dir = await repo();
+    const sessionId = "s-promise";
+    makeGooseDb([
+      { sessionId, role: "user", contentJson: textBlock("Add screenshot checks."), ts: 100 },
+      { sessionId, role: "assistant", contentJson: textBlock("Adding both."), ts: 101 },
+    ]);
+    const stop = () => hookStopBlock(dir, { event: "Stop", session_id: sessionId, working_dir: dir }, { TYPESAFE_API_KEY: "" });
+    expect(await stop()).toMatchObject({ code: 2, err: expect.stringContaining("Do the promised work now") });
+    const db = new DatabaseSync(dbPath);
+    try {
+      db.prepare("INSERT INTO messages (session_id, role, content_json, created_timestamp) VALUES (?, 'assistant', ?, 102)")
+        .run(sessionId, JSON.stringify([{ type: "toolRequest", id: "test", toolCall: { value: { name: "test" } } }]));
+    } finally {
+      db.close();
+    }
+    expect(await stop()).toMatchObject({ code: 0, err: "" });
+  });
+
   it("over-claiming session ('all tests pass' with no verifying run) → exit 2, stderr names the claim + the fix-it instruction", async () => {
     const dir = await repo();
     makeGooseDb([

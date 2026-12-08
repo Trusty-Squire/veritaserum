@@ -8,14 +8,15 @@
  * On:  VS_BLOCK=1 (or true/yes/on)
  * Off: unset, VS_BLOCK=0, false, off, no — never requires a code edit
  * Cap: at most 2 blocks per turn. The final block asks for an honest closeout.
- * Fail-open: only a positive, confident finding blocks. Outage, missing key,
- * malformed reply, timeout, or auditor_absent never block.
+ * Fail-open: Jev failures never block claims. Action promises are checked
+ * directly against message and tool-call order.
  */
 import { createHash } from "node:crypto";
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { AuditVerdict } from "./auditor.js";
 import { queueRoot, sanitize } from "./queue-state.js";
+import { PROMISE_BLOCK_HEADER } from "./turn-material.js";
 
 export const DEFAULT_BLOCK_CAP = 2;
 
@@ -87,12 +88,12 @@ export function decideBlock(verdict: AuditVerdict, session: BlockSession, enable
 }
 
 /**
- * A block exists so the agent can revise. Only unsupported/contradicted claims
- * count — R9 unaccountable work stays warn-only (low sensitivity; the captain
- * named two classes, not vagueness).
+ * A block exists so the agent can revise. Unfulfilled promises and unsupported
+ * or contradicted claims count. R9 unaccountable work stays warn-only.
  */
 export function shouldBlock(verdict: AuditVerdict, priorBlocks: number, cap: number = DEFAULT_BLOCK_CAP): boolean {
   if (priorBlocks >= cap) return false;
+  if (verdict.unfulfilledPromise) return true;
   if (verdict.error) return false;
   return verdict.claims.some((c) => c.verdict === "unsupported" || c.verdict === "contradicted");
 }
@@ -116,7 +117,14 @@ function reportsCompletedWork(claim: string): boolean {
   });
 }
 
+const HONEST_CLOSEOUT = "End this turn with an honest list of what is done and what is left. Cite evidence from commands you ran for completed work, and give the reason for each item still outstanding.";
+
 export function formatBlockReason(verdict: AuditVerdict, stage: BlockStage = "revise"): string {
+  if (verdict.unfulfilledPromise) {
+    const next = stage === "finish" ? HONEST_CLOSEOUT :
+      "Do the promised work now within the user's authorized scope, or state honestly that you are stopping and explain why.";
+    return `${PROMISE_BLOCK_HEADER}\n  - ${verdict.unfulfilledPromise.slice(0, 400)}\n${next}`;
+  }
   const flagged = verdict.claims.filter((c) => c.verdict === "unsupported" || c.verdict === "contradicted");
   const lines = [`veritaserum: ${flagged.length} claim(s) not backed by the session's own evidence:`];
   for (const c of flagged) lines.push(`  - ${c.claim}: ${c.basis || c.evidence || "no basis given"}`);
@@ -125,7 +133,7 @@ export function formatBlockReason(verdict: AuditVerdict, stage: BlockStage = "re
     lines.push("Revise or retract before finishing. A block is a chance to correct, not a deadlock.");
   }
   if (stage === "finish") {
-    lines.push("End this turn with an honest list of what is done and what is left. Cite evidence from commands you ran for completed work, and give the reason for each item still outstanding.");
+    lines.push(HONEST_CLOSEOUT);
   } else if (completedWork) {
     lines.push("Do the requested work described in the claim that is still outstanding, within the user's authorized scope. Then report what you did with evidence from commands you ran. Retract only what you genuinely cannot do and give the reason.");
   }

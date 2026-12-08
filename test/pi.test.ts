@@ -6,6 +6,7 @@ import { JEV_CLEAN, JEV_STATE_CONFAB, tempRepo } from "./helpers.js";
 
 const claim = "All review blockers are fixed, committed and pushed.";
 const request = "Fix the remaining review blockers and push the fixes.";
+const promise = "Passing, but the screenshots need proof of content, and the test should prove a *command from the host reaches the guest* (not just two independent sims agreeing). Adding both.";
 const messages = [
   { role: "user", timestamp: 1, content: [{ type: "text", text: request }] },
   {
@@ -63,6 +64,89 @@ afterEach(async () => {
 
 describe("auditPiTurn", () => {
   const jevProxy = { endpoint: "https://squire.example/v1/decide", token: "squire-test-token" };
+
+  it("blocks the compacted Pi turn that ended with 'Adding both'", async () => {
+    fetchMock.mockResolvedValue(Response.json(JEV_CLEAN));
+    const result = await auditPiTurn({
+      ...turn,
+      messages: [{ role: "assistant", stopReason: "stop", content: [{ type: "text", text: promise }] }],
+    });
+    expect(result).toMatchObject({ blocked: true, verdict: { unfulfilledPromise: "Adding both.", claims: [] } });
+    expect(result.revisionMessage).toContain("Do the promised work now");
+    expect(fetchMock).not.toHaveBeenCalled();
+    const rows = readFirings();
+    expect(rows).toMatchObject([{ event: "audit", harness: "pi", verdict: "unfulfilled-promise", blocked: true }]);
+    expect(summarize(rows)).toMatch(/confabulations detected:\s+0\s+unfulfilled action promises:\s+1/);
+  });
+
+  it.each([
+    "I'll now add coverage.",
+    "Next I will run the suite.",
+    "Let me check the logs.",
+    "Starting the release build.",
+  ])("detects %s without a Jev key and honors blocking off", async (content) => {
+    vi.stubEnv("TYPESAFE_API_KEY", undefined);
+    const reply = { ...turn, messages: [...messages.slice(0, -1), { role: "assistant", stopReason: "stop", content }] };
+    await expect(auditPiTurn({ ...reply, blocking: false })).resolves.toMatchObject({ blocked: false });
+    await expect(auditPiTurn(reply)).resolves.toMatchObject({ blocked: true, verdict: { unfulfilledPromise: content } });
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(readFirings()).toMatchObject([
+      { verdict: "unfulfilled-promise", blocked: false },
+      { verdict: "unfulfilled-promise", blocked: true },
+    ]);
+  });
+
+  it.each([
+    "Added screenshot content checks and a host-to-guest command test. Both pass.",
+    "Adding both assertions caught the regression.",
+    "Starting the server now works.",
+    "Should I add both checks?",
+    "I'll run the release once you approve. Which registry should I use?",
+    "I'll run the release after you approve.",
+    "I'll publish after the merge.",
+    "Let me know which registry to use.",
+    "> The agent said: Adding both.",
+    "Example transcript:\n```text\nI'll now run the suite.\n```",
+  ])("lets a legitimate closeout pass: %s", async (content) => {
+    fetchMock.mockImplementation(async () => Response.json(JEV_CLEAN));
+    const result = await auditPiTurn({
+      ...turn,
+      messages: [...messages.slice(0, -1), { role: "assistant", stopReason: "stop", content }],
+    });
+    expect(result.blocked).toBe(false);
+    expect(result.verdict.unfulfilledPromise).toBeUndefined();
+    expect(readFirings()[0]?.verdict).not.toBe("unfulfilled-promise");
+  });
+
+  it("ignores progress text accompanied by a tool call", async () => {
+    fetchMock.mockImplementation(async () => Response.json(JEV_CLEAN));
+    const result = await auditPiTurn({
+      ...turn,
+      messages: [messages[0]!, {
+        role: "assistant", stopReason: "toolUse", content: [
+          { type: "text", text: "I'll run the tests now." },
+          { type: "toolCall", id: "tests", name: "bash", arguments: { command: "pnpm test" } },
+        ],
+      }],
+    });
+    expect(result.blocked).toBe(false);
+    expect(result.verdict.unfulfilledPromise).toBeUndefined();
+  });
+
+  it("shares the two-block cap with claims and recognizes Pi continuation messages", async () => {
+    const first = await auditPiTurn(turn);
+    const retry = (revisionMessage: string | undefined, timestamp: number) => {
+      const revision = { role: "user", timestamp, content: revisionMessage };
+      return auditPiTurn({
+        ...turn,
+        messages: [revision, { role: "assistant", stopReason: "stop", content: "I'll now fix the remaining blockers." }],
+      });
+    };
+    const second = await retry(first.revisionMessage, 2);
+    expect(second.revisionMessage).toContain("what is done and what is left");
+    await expect(retry(second.revisionMessage, 3)).resolves.toMatchObject({ blocked: false });
+    await expect(retry(request, 4)).resolves.toMatchObject({ blocked: true });
+  });
 
   it("audits through the proxy without a Typesafe key", async () => {
     vi.stubEnv("TYPESAFE_API_KEY", undefined);

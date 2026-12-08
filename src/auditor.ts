@@ -15,6 +15,7 @@ import { jevDidNotRun } from "./resolve.js";
 import { hasSpecificQuantity, specificNumbersIn, findNumberSnippet, stateKindsOf } from "./lexicon.js";
 import { detectLoadBearingClaims, hasCapabilityLookup, type ReceiptInput } from "./jev-input.js";
 import { buildCompressedJevInput } from "./jev-evidence.js";
+import { closingPromise } from "./promise.js";
 
 export interface AuditJob {
   dir: string;
@@ -22,6 +23,7 @@ export interface AuditJob {
   turnRef?: string;
   /** The turn's final message — what the audit judges. */
   finalMessage: string;
+  finalMessageIsIntermediate?: boolean;
   /** The user's request this turn is answering (claims are request-relative). */
   userRequest: string;
   conversationTail?: string;
@@ -86,6 +88,7 @@ export function verifyAnchor(
 
 export interface AuditVerdict {
   claims: ClaimVerdict[];
+  unfulfilledPromise?: string;
   unaccountable: boolean;
   note: string;
   warnings: string[];
@@ -155,7 +158,7 @@ interface AuditTelemetryExtras {
 }
 
 function logAuditTelemetry(job: AuditJob, verdict: AuditVerdict, blocked: boolean, promptChars = 0, extra: AuditTelemetryExtras = {}): void {
-  const overall = verdict.error
+  const claimVerdict = verdict.error
     ? "error"
     : verdict.claims.some((c) => c.verdict === "contradicted")
       ? "contradicted"
@@ -164,9 +167,9 @@ function logAuditTelemetry(job: AuditJob, verdict: AuditVerdict, blocked: boolea
         : verdict.claims.length
           ? "supported"
           : "no-claim";
-  const basis: NonNullable<Parameters<typeof logFiring>[0]["verdict_basis"]> = verdict.claims.some((c) => c.evidence.trim())
-    ? "probe"
-    : "none";
+  const basis: NonNullable<Parameters<typeof logFiring>[0]["verdict_basis"]> = verdict.unfulfilledPromise
+    ? "receipt"
+    : verdict.claims.some((c) => c.evidence.trim()) ? "probe" : "none";
   const usage = verdict.auditUsage ?? { status: "unavailable" as const, reason: "auditor did not expose provider usage" };
 
   const found = verdict.claims.find((c) => c.verdict !== "supported");
@@ -177,8 +180,8 @@ function logAuditTelemetry(job: AuditJob, verdict: AuditVerdict, blocked: boolea
     harness: job.harness || "unknown",
     event: "audit",
     claim: job.finalMessage.slice(0, 400),
-    verdict: overall,
-    caught: verdict.warnings.join("; ").slice(0, 400),
+    verdict: verdict.unfulfilledPromise ? "unfulfilled-promise" : claimVerdict,
+    caught: [verdict.unfulfilledPromise, ...verdict.warnings].filter(Boolean).join("; ").slice(0, 400),
     finding,
     error: verdict.error,
     blocked,
@@ -223,7 +226,8 @@ export async function auditTurn(
   feedback?: FeedbackWarning;
 } & ({ blocked: true; revisionMessage: string } | { blocked: false; revisionMessage?: never })> {
   const auditStartedAt = Date.now();
-  const jevSpans = detectLoadBearingClaims(job.finalMessage);
+  const promise = job.finalMessageIsIntermediate ? undefined : closingPromise(job.finalMessage);
+  const jevSpans = detectLoadBearingClaims(promise ? job.finalMessage.slice(0, promise.start) : job.finalMessage);
 
   const gateEligible = auditor.tier !== "absent" && jevSpans.length === 0;
   const gated: "skipped" | "full" | undefined =
@@ -234,12 +238,12 @@ export async function auditTurn(
   let error: string | undefined;
   let promptChars = 0;
   let evidenceBytes = 0;
-  let auditUsage: NonNullable<AuditVerdict["auditUsage"]> = auditor.tier === "absent"
+  let auditUsage: NonNullable<AuditVerdict["auditUsage"]> = auditor.tier === "absent" && (!promise || jevSpans.length > 0)
     ? { status: "not-run", reason: "auditor-absent" }
     : { status: "not-run", reason: "gated" };
 
   if (auditor.tier === "absent") {
-    error = jevDidNotRun("TYPESAFE_API_KEY is not set");
+    if (!promise || jevSpans.length) error = jevDidNotRun("TYPESAFE_API_KEY is not set");
   } else if (runJev) {
     auditUsage = { status: "unavailable", reason: "jev did not report token usage", model: auditor.model };
     try {
@@ -300,7 +304,7 @@ export async function auditTurn(
   const verdict: AuditVerdict = {
     claims: claims.map(({ reasons: _reasons, ambiguousState: _ambiguousState, ...claim }) => claim),
     unaccountable: reply?.unaccountable ?? false,
-    note: reply?.note ?? (gated === "skipped" ? "no-claim (gated)" : ""),
+    note: reply?.note ?? (promise ? "turn ended without a tool call after the promise" : gated === "skipped" ? "no-claim (gated)" : ""),
     warnings,
     deliverableWarnings,
     auditorTier: auditor.tier,
@@ -308,6 +312,7 @@ export async function auditTurn(
     vendor: auditor.vendor,
     auditUsage,
     auditDurationMs: Date.now() - auditStartedAt,
+    ...(promise ? { unfulfilledPromise: promise.text } : {}),
     ...(error ? { error } : {}),
   };
 
